@@ -505,9 +505,9 @@ def visium_hd(
         image = images[dataset_id + "_cytassist_image"]
         transform_matrices = _get_transform_matrices(metadata, hd_layout)
         projective0 = transform_matrices["cytassist_colrow_to_spot_colrow"]
-        projective1 = transform_matrices["spot_colrow_to_microscope_colrow"]
-        projective = projective1 @ projective0
-        projective /= projective[2, 2]
+        projective1 = transform_matrices.get("spot_colrow_to_microscope_colrow")
+        projective = projective0 if projective1 is None else projective1 @ projective0
+        projective = projective / projective[2, 2]
         if _projective_matrix_is_affine(projective):
             affine = Affine(projective, input_axes=("x", "y"), output_axes=("x", "y"))
             set_transformation(image, affine, dataset_id)
@@ -731,7 +731,7 @@ def _parse_metadata(path: Path, filename_prefix: str) -> tuple[dict[str, Any], d
 
 
 def _get_transform_matrices(metadata: dict[str, Any], hd_layout: dict[str, Any]) -> dict[str, ArrayLike]:
-    """Gets 4 projective transformation matrices, describing how to align the CytAssist, spots and microscope coordinates.
+    """Get the projective transformations provided for the CytAssist, spot and microscope coordinates.
 
     Parameters
     ----------
@@ -742,11 +742,7 @@ def _get_transform_matrices(metadata: dict[str, Any], hd_layout: dict[str, Any])
 
     Returns
     -------
-    A dictionary containing four projective transformation matrices:
-    - CytAssist col/row to Spot col/row
-    - Spot col/row to CytAssist col/row
-    - Microscope col/row to Spot col/row
-    - Spot col/row to Microscope col/row
+    The layout matrix and the non-null transformations between CytAssist, spot and microscope coordinates.
     """
     transform_matrices = {}
 
@@ -760,7 +756,8 @@ def _get_transform_matrices(metadata: dict[str, Any], hd_layout: dict[str, Any])
         VisiumHDKeys.SPOT_COLROW_TO_MICROSCOPE_COLROW,
     ]:
         coefficients = metadata[VisiumHDKeys.TRANSFORM_MATRICES][key]
-        transform_matrices[key] = np.array(coefficients).reshape(3, 3)
+        if coefficients is not None:
+            transform_matrices[key] = np.array(coefficients).reshape(3, 3)
 
     return transform_matrices
 
