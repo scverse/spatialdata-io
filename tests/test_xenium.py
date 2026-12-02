@@ -1,11 +1,15 @@
+import json
 import math
 import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
+import tifffile
+import zarr
 from click.testing import CliRunner
 from pytest_mock import MockerFixture
 from spatialdata import match_table_to_element, read_zarr
@@ -63,9 +67,120 @@ def test_roundtrip_with_data_limits() -> None:
     assert np.array_equal(cell_id_str, f0(*f1(cell_id_str)))
 
 
+@pytest.fixture
+def xenium_v3_synthetic(tmp_path: Path) -> Path:
+    path = tmp_path / "xenium-v3"
+    focus_dir = path / "morphology_focus"
+    focus_dir.mkdir(parents=True)
+    (path / "experiment.xenium").write_text(
+        json.dumps({"analysis_sw_version": "xenium-3.0.0", "pixel_size": 0.5}), encoding="utf-8"
+    )
+    tifffile.imwrite(focus_dir / "morphology_focus_0000.ome.tif", np.full((16, 16), 17, dtype=np.uint16), ome=True)
+
+    cells = np.zeros((16, 16), dtype=np.uint16)
+    cells[1:8, 1:8] = 1
+    cells[8:15, 8:15] = 2
+    nuclei = np.zeros_like(cells)
+    nuclei[2:4, 2:4] = 1
+    nuclei[5:7, 5:7] = 2
+    with zarr.storage.ZipStore(path / "cells.zarr.zip", mode="w") as store:
+        group = zarr.group(store=store, zarr_format=2)
+        group.create_array("cell_id", data=np.array([[1, 1], [3, 1]], dtype=np.uint32))
+        group.create_array("masks/0", data=nuclei)
+        group.create_array("masks/1", data=cells)
+        group.create_array("polygon_sets/0/cell_index", data=np.array([0, 0], dtype=np.int64))
+        group.create_array("polygon_sets/1/cell_index", data=np.array([0, 1], dtype=np.int64))
+        summary = np.zeros((2, 8))
+        summary[:, -1] = [2, 0]
+        group.create_array(
+            "cell_summary",
+            data=summary,
+            attributes={
+                "column_names": [
+                    "cell_centroid_x",
+                    "cell_centroid_y",
+                    "cell_area",
+                    "nucleus_centroid_x",
+                    "nucleus_centroid_y",
+                    "nucleus_area",
+                    "z_level",
+                    "nucleus_count",
+                ]
+            },
+        )
+
+    ids = ["aaaaaaab-1", "aaaaaaad-1"]
+    pd.DataFrame(
+        {"cell_id": ids, "x_centroid": [2.0, 5.0], "y_centroid": [2.0, 5.0], "cell_area": [4.0, 4.0]}
+    ).to_parquet(path / "cells.parquet")
+    with h5py.File(path / "cell_feature_matrix.h5", "w") as h5:
+        matrix = h5.create_group("matrix")
+        matrix["barcodes"] = np.array(ids, dtype="S")
+        matrix["shape"] = [1, 2]
+        matrix["data"] = [2, 5]
+        matrix["indices"] = [0, 0]
+        matrix["indptr"] = [0, 1, 2]
+        features = matrix.create_group("features")
+        features["id"] = [b"fixture-id"]
+        features["name"] = [b"fixture-feature"]
+        features["feature_type"] = [b"Gene Expression"]
+    return path
+
+
+@pytest.mark.parametrize("use_cli", [False, True], ids=["reader", "cli"])
+def test_synthetic_xenium_v3(xenium_v3_synthetic: Path, tmp_path: Path, runner: CliRunner, use_cli: bool) -> None:
+    if use_cli:
+        output = tmp_path / "data.zarr"
+        result = runner.invoke(
+            xenium_wrapper,
+            [
+                "--input",
+                str(xenium_v3_synthetic),
+                "--output",
+                str(output),
+                "--cells-boundaries",
+                "False",
+                "--nucleus-boundaries",
+                "False",
+                "--transcripts",
+                "False",
+                "--aligned-images",
+                "False",
+                "--image-models-kwargs",
+                '{"scale_factors": null}',
+                "--labels-models-kwargs",
+                '{"scale_factors": null}',
+            ],
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        sdata = read_zarr(output)
+    else:
+        sdata = xenium(
+            xenium_v3_synthetic,
+            cells_boundaries=False,
+            nucleus_boundaries=False,
+            transcripts=False,
+            aligned_images=False,
+            image_models_kwargs={"scale_factors": None},
+            labels_models_kwargs={"scale_factors": None},
+        )
+
+    focus = sdata.images["morphology_focus"]
+    assert focus.dims == ("c", "y", "x")
+    assert focus.coords["c"].values.tolist() == ["DAPI"]
+    np.testing.assert_array_equal(focus.values, np.full((1, 16, 16), 17))
+    assert set(np.unique(sdata.labels["cell_labels"].values)) == {0, 1, 2}
+    assert set(np.unique(sdata.labels["nucleus_labels"].values)) == {0, 1, 2}
+    table = sdata.tables["table"]
+    assert get_table_keys(table)[2] == "cell_labels"
+    assert table.obs["cell_id"].tolist() == ["aaaaaaab-1", "aaaaaaad-1"]
+    assert table.obs["cell_labels"].tolist() == [1, 2]
+    assert table.obs["nucleus_count"].tolist() == [2, 0]
+
+
 # See https://github.com/scverse/spatialdata-io/blob/main/.github/workflows/prepare_test_data.yaml for instructions on
 # how to download and place the data on disk
-# TODO: add tests for Xenium 3.0.0
+# TODO: add tests with a complete Xenium 3.0.0 export
 @skip_if_below_python_version()
 @pytest.mark.parametrize(
     "dataset,expected",
@@ -95,7 +210,7 @@ def test_example_data_data_extent(dataset: str, expected: str) -> None:
     assert str(extent) == expected
 
 
-# TODO: add tests for Xenium 3.0.0
+# TODO: add tests with a complete Xenium 3.0.0 export
 @skip_if_below_python_version()
 @pytest.mark.parametrize(
     "dataset",
@@ -190,7 +305,7 @@ def test_example_data_index_integrity(dataset: str) -> None:
         ]
 
 
-# TODO: add tests for Xenium 3.0.0
+# TODO: add tests with a complete Xenium 3.0.0 export
 @skip_if_below_python_version()
 @pytest.mark.parametrize(
     "dataset",
