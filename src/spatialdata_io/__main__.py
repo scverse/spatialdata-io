@@ -459,8 +459,9 @@ def steinbock_wrapper(
     "--read-square-bin",
     type=bool,
     default=True,
-    help="If True, will read the square bin ``{xx.GEF_FILE!r}`` file and build corresponding points element. [default: True]",
+    help="Read the square bin GEF file. [default: True]",
 )
+@click.option("--bins-as-squares", is_flag=True, help="Represent square bins as polygons.")
 @click.option(
     "--optional-tif", type=bool, default=False, help="If True, will read ``{xx.TISSUE_TIF!r}`` files. [default: False]"
 )
@@ -484,6 +485,7 @@ def stereoseq_wrapper(
     optional_tif: bool = False,
     imread_kwargs: str = "{}",
     image_models_kwargs: str = "{}",
+    bins_as_squares: bool = False,
 ) -> None:
     """Stereoseq conversion to SpatialData."""
     from spatialdata_io.readers.stereoseq import stereoseq
@@ -492,6 +494,7 @@ def stereoseq_wrapper(
         input,
         dataset_id=dataset_id,
         read_square_bin=read_square_bin,
+        bins_as_squares=bins_as_squares,
         optional_tif=optional_tif,
         imread_kwargs=_parse_json_param(imread_kwargs, "imread_kwargs"),
         image_models_kwargs=_parse_json_param(image_models_kwargs, "image_models_kwargs"),
