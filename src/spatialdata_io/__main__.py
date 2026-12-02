@@ -712,6 +712,7 @@ def visium_hd_wrapper(
 @click.option(
     "--morphology-focus", type=bool, default=True, help="Whether to read morphology focus image. [default: True]"
 )
+@click.option("--morphology-z-stack", type=bool, default=False, help="Whether to read the DAPI morphology Z-stack.")
 @click.option(
     "--aligned-images",
     type=bool,
@@ -760,6 +761,7 @@ def xenium_wrapper(
     transcripts: bool = True,
     morphology_mip: bool = True,
     morphology_focus: bool = True,
+    morphology_z_stack: bool = False,
     aligned_images: bool = True,
     cells_table: bool = True,
     gex_only: bool = True,
@@ -780,6 +782,7 @@ def xenium_wrapper(
         transcripts=transcripts,
         morphology_mip=morphology_mip,
         morphology_focus=morphology_focus,
+        morphology_z_stack=morphology_z_stack,
         aligned_images=aligned_images,
         cells_table=cells_table,
         gex_only=gex_only,

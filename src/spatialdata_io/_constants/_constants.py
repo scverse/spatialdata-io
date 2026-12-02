@@ -134,6 +134,7 @@ class XeniumKeys(ModeEnum):
     CELL_NUCLEUS_AREA = "nucleus_area"
 
     # morphology images
+    MORPHOLOGY_Z_STACK_FILE = "morphology.ome.tif"
     # before version 2.0.0
     MORPHOLOGY_MIP_FILE = "morphology_mip.ome.tif"
     MORPHOLOGY_FOCUS_FILE = "morphology_focus.ome.tif"
@@ -159,6 +160,7 @@ class XeniumKeys(ModeEnum):
 
     # specs keys
     ANALYSIS_SW_VERSION = "analysis_sw_version"
+    Z_STEP_SIZE = "z_step_size"
     # spec which contains xeniumranger version whenever xeniumranger is used to resegment the data; the new, resegmented data
     # needs to be parsed by considering the xeniumranger version
     XENIUM_RANGER = "xenium_ranger"

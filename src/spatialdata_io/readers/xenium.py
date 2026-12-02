@@ -33,6 +33,7 @@ from skimage.draw import polygon
 from spatialdata import SpatialData
 from spatialdata.models import (
     Image2DModel,
+    Image3DModel,
     Labels2DModel,
     PointsModel,
     ShapesModel,
@@ -284,6 +285,7 @@ def xenium(
     transcripts: bool = True,
     morphology_mip: bool = True,
     morphology_focus: bool = True,
+    morphology_z_stack: bool = False,
     aligned_images: bool = True,
     cells_table: bool = True,
     n_jobs: int | None = None,
@@ -304,6 +306,7 @@ def xenium(
         - ``{xx.CELL_METADATA_FILE!r}``: File containing cell metadata.
         - ``{xx.MORPHOLOGY_MIP_FILE!r}``: File containing morphology mip.
         - ``{xx.MORPHOLOGY_FOCUS_FILE!r}``: File containing morphology focus.
+        - ``{xx.MORPHOLOGY_Z_STACK_FILE!r}``: Optional DAPI morphology Z-stack.
 
     .. seealso::
 
@@ -333,6 +336,9 @@ def xenium(
         Whether to read the morphology mip image (available in versions < 2.0.0).
     morphology_focus
         Whether to read the morphology focus image.
+    morphology_z_stack
+        Whether to read the DAPI Z-stack as ``morphology_z_stack``. X and Y use the native pixel coordinates.
+        Z uses the spacing from the experiment metadata when available and plane indices otherwise.
     aligned_images
         Whether to also parse, when available, additional H&E or IF aligned images. For more control over the aligned
         images being read, in particular, to specify the axes of the aligned images, please set this parameter to
@@ -348,7 +354,7 @@ def xenium(
     imread_kwargs
         Keyword arguments to pass to the image reader.
     image_models_kwargs
-        Keyword arguments to pass to the image models.
+        Keyword arguments to pass to the 2D image models.
     labels_models_kwargs
         Keyword arguments to pass to the labels models.
 
@@ -510,6 +516,8 @@ def xenium(
         images["morphology_mip"] = _get_images(path, XeniumKeys.MORPHOLOGY_MIP_FILE, imread_kwargs, image_models_kwargs)
     if morphology_focus:
         images["morphology_focus"] = _get_morphology_focus(path, version, imread_kwargs, image_models_kwargs)
+    if morphology_z_stack:
+        images["morphology_z_stack"] = _get_morphology_z_stack(path, specs.get(XeniumKeys.Z_STEP_SIZE), imread_kwargs)
 
     # --- assemble SpatialData ---
     tables = {"table": table} if table is not None else {}
@@ -971,6 +979,24 @@ def _get_images(
         dims=("c", "y", "x"),
         rgb=None,
         **image_models_kwargs,
+    )
+
+
+def _get_morphology_z_stack(path: Path, z_step_size: float | None, imread_kwargs: Mapping[str, Any]) -> DataArray:
+    image_path = path / XeniumKeys.MORPHOLOGY_Z_STACK_FILE
+    with tifffile.TiffFile(image_path) as tif:
+        axes = tif.series[0].axes
+    if axes != "ZYX":
+        raise ValueError(f"Expected ZYX axes for the DAPI morphology stack, found {axes!r} in {image_path}.")
+
+    stack = imread(image_path, **imread_kwargs)
+    transformation = Scale([z_step_size], axes=("z",)) if z_step_size is not None else Identity()
+    return Image3DModel.parse(
+        stack[None, ...],
+        dims=("c", "z", "y", "x"),
+        c_coords=["DAPI"],
+        transformations={"global": transformation},
+        scale_factors=None,
     )
 
 

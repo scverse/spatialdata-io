@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from pytest_mock import MockerFixture
 from spatialdata import match_table_to_element, read_zarr
 from spatialdata.models import get_table_keys
+from spatialdata.transformations import get_transformation
 
 from spatialdata_io.__main__ import xenium_wrapper
 from spatialdata_io.readers.xenium import (
@@ -67,15 +68,39 @@ def test_roundtrip_with_data_limits() -> None:
     assert np.array_equal(cell_id_str, f0(*f1(cell_id_str)))
 
 
+def _write_xenium_v3_focus(directory: Path) -> None:
+    directory.mkdir(parents=True)
+    files = [directory / f"morphology_focus_{i:04}.ome.tif" for i in range(4)]
+    ids = [f"urn:uuid:00000000-0000-0000-0000-{i + 1:012}" for i in range(4)]
+    channels = "".join(f'<Channel ID="Channel:0:{i}" SamplesPerPixel="1"/>' for i in range(4))
+    # Each file stores one plane. The OME metadata links all four channel files.
+    planes = "".join(
+        f'<TiffData IFD="0" FirstC="{i}" FirstT="0" FirstZ="0" PlaneCount="1">'
+        f'<UUID FileName="{file.name}">{ids[i]}</UUID></TiffData>'
+        for i, file in enumerate(files)
+    )
+    for i, file in enumerate(files):
+        metadata = (
+            f'<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06" UUID="{ids[i]}">'
+            '<Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint16" '
+            f'SizeX="16" SizeY="16" SizeC="4" SizeZ="1" SizeT="1">{channels}{planes}</Pixels></Image></OME>'
+        )
+        tifffile.imwrite(file, np.full((16, 16), 17 + i, dtype=np.uint16), description=metadata, metadata=None)
+
+
 @pytest.fixture
 def xenium_v3_synthetic(tmp_path: Path) -> Path:
     path = tmp_path / "xenium-v3"
-    focus_dir = path / "morphology_focus"
-    focus_dir.mkdir(parents=True)
+    _write_xenium_v3_focus(path / "morphology_focus")
     (path / "experiment.xenium").write_text(
-        json.dumps({"analysis_sw_version": "xenium-3.0.0", "pixel_size": 0.5}), encoding="utf-8"
+        json.dumps({"analysis_sw_version": "xenium-3.0.0", "pixel_size": 0.5, "z_step_size": 2.5}), encoding="utf-8"
     )
-    tifffile.imwrite(focus_dir / "morphology_focus_0000.ome.tif", np.full((16, 16), 17, dtype=np.uint16), ome=True)
+    tifffile.imwrite(
+        path / "morphology.ome.tif",
+        np.arange(3 * 16 * 16, dtype=np.uint16).reshape(3, 16, 16),
+        photometric="minisblack",
+        metadata={"axes": "ZYX"},
+    )
 
     cells = np.zeros((16, 16), dtype=np.uint16)
     cells[1:8, 1:8] = 1
@@ -91,7 +116,7 @@ def xenium_v3_synthetic(tmp_path: Path) -> Path:
         group.create_array("polygon_sets/0/cell_index", data=np.array([0, 0], dtype=np.int64))
         group.create_array("polygon_sets/1/cell_index", data=np.array([0, 1], dtype=np.int64))
         summary = np.zeros((2, 8))
-        summary[:, -1] = [2, 0]
+        summary[:, -2:] = [[2, 2], [4, 0]]
         group.create_array(
             "cell_summary",
             data=summary,
@@ -113,17 +138,36 @@ def xenium_v3_synthetic(tmp_path: Path) -> Path:
     pd.DataFrame(
         {"cell_id": ids, "x_centroid": [2.0, 5.0], "y_centroid": [2.0, 5.0], "cell_area": [4.0, 4.0]}
     ).to_parquet(path / "cells.parquet")
+    for element, polygons in {"cell": [(1, 1, 8), (2, 8, 15)], "nucleus": [(1, 2, 4), (2, 5, 7)]}.items():
+        vertices = [
+            (label, x * 0.5, y * 0.5)
+            for label, lo, hi in polygons
+            for x, y in [(lo, lo), (hi, lo), (hi, hi), (lo, hi), (lo, lo)]
+        ]
+        pd.DataFrame(vertices, columns=["label_id", "vertex_x", "vertex_y"]).to_parquet(
+            path / f"{element}_boundaries.parquet"
+        )
+    pd.DataFrame(
+        {
+            "cell_id": ids,
+            "feature_name": ["fixture-feature", "fixture-control"],
+            "x_location": [2.0, 5.0],
+            "y_location": [2.0, 5.0],
+            "z_location": [2.0, 4.0],
+        }
+    ).to_parquet(path / "transcripts.parquet")
     with h5py.File(path / "cell_feature_matrix.h5", "w") as h5:
         matrix = h5.create_group("matrix")
         matrix["barcodes"] = np.array(ids, dtype="S")
-        matrix["shape"] = [1, 2]
-        matrix["data"] = [2, 5]
-        matrix["indices"] = [0, 0]
-        matrix["indptr"] = [0, 1, 2]
+        matrix["shape"] = [2, 2]
+        matrix["data"] = [2, 1, 5, 3]
+        matrix["indices"] = [0, 1, 0, 1]
+        matrix["indptr"] = [0, 2, 4]
         features = matrix.create_group("features")
-        features["id"] = [b"fixture-id"]
-        features["name"] = [b"fixture-feature"]
-        features["feature_type"] = [b"Gene Expression"]
+        features["id"] = [b"fixture-id", b"fixture-control-id"]
+        features["name"] = [b"fixture-feature", b"fixture-control"]
+        features["feature_type"] = [b"Gene Expression", b"Genomic Control"]
+        features["genome"] = [b"fixture", b"fixture"]
     return path
 
 
@@ -138,13 +182,9 @@ def test_synthetic_xenium_v3(xenium_v3_synthetic: Path, tmp_path: Path, runner: 
                 str(xenium_v3_synthetic),
                 "--output",
                 str(output),
-                "--cells-boundaries",
-                "False",
-                "--nucleus-boundaries",
-                "False",
-                "--transcripts",
-                "False",
-                "--aligned-images",
+                "--morphology-z-stack",
+                "True",
+                "--gex-only",
                 "False",
                 "--image-models-kwargs",
                 '{"scale_factors": null}',
@@ -157,18 +197,23 @@ def test_synthetic_xenium_v3(xenium_v3_synthetic: Path, tmp_path: Path, runner: 
     else:
         sdata = xenium(
             xenium_v3_synthetic,
-            cells_boundaries=False,
-            nucleus_boundaries=False,
-            transcripts=False,
-            aligned_images=False,
+            morphology_z_stack=True,
+            gex_only=False,
             image_models_kwargs={"scale_factors": None},
             labels_models_kwargs={"scale_factors": None},
         )
 
     focus = sdata.images["morphology_focus"]
     assert focus.dims == ("c", "y", "x")
-    assert focus.coords["c"].values.tolist() == ["DAPI"]
-    np.testing.assert_array_equal(focus.values, np.full((1, 16, 16), 17))
+    assert focus.coords["c"].values.tolist() == ["DAPI", "ATP1A1/CD45/E-Cadherin", "18S", "AlphaSMA/Vimentin"]
+    np.testing.assert_array_equal(focus.values, np.broadcast_to(np.arange(17, 21)[:, None, None], (4, 16, 16)))
+    stack = sdata.images["morphology_z_stack"]
+    assert stack.dims == ("c", "z", "y", "x")
+    assert stack.coords["c"].values.tolist() == ["DAPI"]
+    np.testing.assert_array_equal(stack.values, np.arange(3 * 16 * 16).reshape(1, 3, 16, 16))
+    np.testing.assert_array_equal(
+        get_transformation(stack).to_affine_matrix(("z", "y", "x"), ("z", "y", "x")), np.diag([2.5, 1, 1, 1])
+    )
     assert set(np.unique(sdata.labels["cell_labels"].values)) == {0, 1, 2}
     assert set(np.unique(sdata.labels["nucleus_labels"].values)) == {0, 1, 2}
     table = sdata.tables["table"]
@@ -176,11 +221,21 @@ def test_synthetic_xenium_v3(xenium_v3_synthetic: Path, tmp_path: Path, runner: 
     assert table.obs["cell_id"].tolist() == ["aaaaaaab-1", "aaaaaaad-1"]
     assert table.obs["cell_labels"].tolist() == [1, 2]
     assert table.obs["nucleus_count"].tolist() == [2, 0]
+    assert table.obs["z_level"].tolist() == [2, 4]
+    np.testing.assert_array_equal(table.X.toarray(), [[2, 1], [5, 3]])
+    assert set(table.var["feature_types"]) == {"Gene Expression", "Genomic Control"}
+    assert set(sdata.shapes["cell_boundaries"].index) == set(table.obs["cell_id"])
+    assert sdata.shapes["nucleus_boundaries"].index.tolist() == [1, 2]
+    assert sdata.shapes["nucleus_boundaries"]["cell_id"].tolist() == ["aaaaaaab-1", "aaaaaaab-1"]
+    assert len(sdata.points["transcripts"]) == 2
+    assert match_table_to_element(sdata, element_name="cell_labels", table_name="table").n_obs == 2
 
 
 # See https://github.com/scverse/spatialdata-io/blob/main/.github/workflows/prepare_test_data.yaml for instructions on
 # how to download and place the data on disk
-# TODO: add tests with a complete Xenium 3.0.0 export
+XENIUM_XOA3_MOUSE = "Xenium_Prime_Mouse_Ileum_tiny_outs"
+
+
 @skip_if_below_python_version()
 @pytest.mark.parametrize(
     "dataset,expected",
@@ -197,6 +252,7 @@ def test_synthetic_xenium_v3(xenium_v3_synthetic: Path, tmp_path: Path, runner: 
             "Xenium_V1_Protein_Human_Kidney_tiny_outs",
             "{'y': (0, 6915), 'x': (0, 2963), 'z': (6, 22)}",
         ),
+        (XENIUM_XOA3_MOUSE, "{'y': (0, 3522), 'x': (0, 5789), 'z': (7, 32)}"),
     ],
 )
 def test_example_data_data_extent(dataset: str, expected: str) -> None:
@@ -210,18 +266,33 @@ def test_example_data_data_extent(dataset: str, expected: str) -> None:
     assert str(extent) == expected
 
 
-# TODO: add tests with a complete Xenium 3.0.0 export
 @skip_if_below_python_version()
 @pytest.mark.parametrize(
     "dataset",
-    ["Xenium_V1_human_Breast_2fov_outs", "Xenium_V1_human_Lung_2fov_outs", "Xenium_V1_Protein_Human_Kidney_tiny_outs"],
+    [
+        "Xenium_V1_human_Breast_2fov_outs",
+        "Xenium_V1_human_Lung_2fov_outs",
+        "Xenium_V1_Protein_Human_Kidney_tiny_outs",
+        XENIUM_XOA3_MOUSE,
+    ],
 )
 def test_example_data_index_integrity(dataset: str) -> None:
     f = Path("./data") / dataset
     assert f.is_dir()
     sdata = xenium(f, cells_as_circles=False)
 
-    if dataset == "Xenium_V1_human_Breast_2fov_outs":
+    if dataset == XENIUM_XOA3_MOUSE:
+        table = sdata["table"]
+        assert table.n_obs == 23
+        assert "morphology_z_stack" not in sdata.images
+        assert get_table_keys(table) == ("cell_labels", "region", "cell_labels")
+        assert set(table.obs["cell_id"]) == set(sdata["cell_boundaries"].index)
+        assert set(table.obs["cell_labels"]) == _label_ids(sdata["cell_labels"])
+        assert set(sdata["nucleus_boundaries"].index) == _label_ids(sdata["nucleus_labels"])
+        assert set(sdata["nucleus_boundaries"]["cell_id"]) == set(table.obs["cell_id"])
+        assert match_table_to_element(sdata, element_name="cell_labels", table_name="table").n_obs == 23
+        assert len(sdata["transcripts"]) == 1985
+    elif dataset == "Xenium_V1_human_Breast_2fov_outs":
         # fmt: off
         # test elements
         assert sdata["morphology_focus"]["scale0"]["image"].sel(c="DAPI", y=20.5, x=20.5).data.compute() == 94
@@ -305,11 +376,15 @@ def test_example_data_index_integrity(dataset: str) -> None:
         ]
 
 
-# TODO: add tests with a complete Xenium 3.0.0 export
 @skip_if_below_python_version()
 @pytest.mark.parametrize(
     "dataset",
-    ["Xenium_V1_human_Breast_2fov_outs", "Xenium_V1_human_Lung_2fov_outs", "Xenium_V1_Protein_Human_Kidney_tiny_outs"],
+    [
+        "Xenium_V1_human_Breast_2fov_outs",
+        "Xenium_V1_human_Lung_2fov_outs",
+        "Xenium_V1_Protein_Human_Kidney_tiny_outs",
+        XENIUM_XOA3_MOUSE,
+    ],
 )
 def test_cli_xenium(runner: CliRunner, dataset: str) -> None:
     f = Path("./data") / dataset
@@ -326,7 +401,32 @@ def test_cli_xenium(runner: CliRunner, dataset: str) -> None:
             ],
         )
         assert result.exit_code == 0, result.output
-        _ = read_zarr(output_zarr)
+        sdata = read_zarr(output_zarr)
+        if dataset == XENIUM_XOA3_MOUSE:
+            assert match_table_to_element(sdata, element_name="cell_labels", table_name="table").n_obs == 23
+
+
+@skip_if_below_python_version()
+@pytest.mark.parametrize("dataset", [XENIUM_XOA3_MOUSE])
+def test_xenium_morphology_z_stack(dataset: str) -> None:
+    sdata = xenium(
+        Path("./data") / dataset,
+        cells_boundaries=False,
+        nucleus_boundaries=False,
+        cells_labels=False,
+        nucleus_labels=False,
+        cells_table=False,
+        transcripts=False,
+        morphology_focus=False,
+        morphology_z_stack=True,
+    )
+    stack = sdata.images["morphology_z_stack"]
+    assert stack.dims == ("c", "z", "y", "x")
+    assert stack.shape == (1, 11, 3522, 5789)
+    np.testing.assert_array_equal(
+        stack.isel(c=0, y=1761, x=2894).values,
+        [5650, 5201, 5029, 4304, 3211, 3524, 4062, 4929, 5725, 5756, 5320],
+    )
 
 
 # A real pre-1.3.0 (XOA 1.0.2) bundle reduced to the CSV outputs a GEO deposit typically keeps:
@@ -470,6 +570,8 @@ def test_xenium_csv_only_hex_labels() -> None:
         ("Xenium_V1_MultiCellSeg_Human_Ovary_tiny_outs", True),
         ("Xenium_V1_Protein_Human_Kidney_tiny_outs", False),
         ("Xenium_V1_Protein_Human_Kidney_tiny_outs", True),
+        (XENIUM_XOA3_MOUSE, False),
+        (XENIUM_XOA3_MOUSE, True),
     ],
 )
 def test_xenium_other_feature_types(dataset: str, gex_only: bool) -> None:
@@ -478,6 +580,15 @@ def test_xenium_other_feature_types(dataset: str, gex_only: bool) -> None:
     sdata = xenium(f, cells_as_circles=False, gex_only=gex_only)
     if gex_only:
         assert set(sdata["table"].var["feature_types"]) == {"Gene Expression"}
+    elif dataset == XENIUM_XOA3_MOUSE:
+        assert set(sdata["table"].var["feature_types"]) == {
+            "Deprecated Codeword",
+            "Gene Expression",
+            "Genomic Control",
+            "Negative Control Codeword",
+            "Negative Control Probe",
+            "Unassigned Codeword",
+        }
     elif dataset == "Xenium_V1_human_Lung_2fov_outs":
         assert set(sdata["table"].var["feature_types"]) == {
             "Deprecated Codeword",
