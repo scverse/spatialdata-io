@@ -11,10 +11,12 @@ from spatialdata_io._constants._constants import VisiumHDKeys as VK
 from spatialdata_io.readers.visium_hd import visium_hd
 
 
-@pytest.mark.parametrize("has_microscope_transform", [False, True])
+@pytest.mark.parametrize("has_microscope_transform,projective", [(False, False), (True, False), (False, True)])
 @pytest.mark.filterwarnings("ignore:No full resolution image found:UserWarning")
-def test_cytassist_without_microscope_image(tmp_path: Path, has_microscope_transform: bool) -> None:
+def test_cytassist_without_microscope_image(tmp_path: Path, has_microscope_transform: bool, projective: bool) -> None:
     cytassist_to_spot = np.array([[2, 0, 3], [0, 2, 4], [0, 0, 1]], dtype=float)
+    if projective:
+        cytassist_to_spot[2, 0] = 0.05
     spot_to_microscope = np.array([[1, 0, 5], [0, 1, 6], [0, 0, 1]], dtype=float)
     metadata = {
         VK.HD_LAYOUT_JSON: json.dumps({VK.FILE_FORMAT: "1.0", VK.TRANSFORM: np.eye(3).tolist()}),
@@ -34,6 +36,10 @@ def test_cytassist_without_microscope_image(tmp_path: Path, has_microscope_trans
         Image.new("RGB", (6, 5)).save(tmp_path / name)
 
     sdata = visium_hd(tmp_path, dataset_id="example", load_all_images=True, load_segmentations_only=True)
-    transform = get_transformation(sdata.images["example_cytassist_image"], "example")
+    image = sdata.images["example_cytassist_image"]
+    transform = get_transformation(image, "example")
     expected = spot_to_microscope @ cytassist_to_spot if has_microscope_transform else cytassist_to_spot
+    if projective:
+        expected[2] = [0, 0, 1]
+        assert (image.sizes["y"], image.sizes["x"]) == (4, 4)
     np.testing.assert_allclose(transform.to_affine_matrix(("x", "y"), ("x", "y")), expected)

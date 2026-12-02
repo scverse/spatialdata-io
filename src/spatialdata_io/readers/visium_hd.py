@@ -504,8 +504,8 @@ def visium_hd(
         )
         image = images[dataset_id + "_cytassist_image"]
         transform_matrices = _get_transform_matrices(metadata, hd_layout)
-        projective0 = transform_matrices["cytassist_colrow_to_spot_colrow"]
-        projective1 = transform_matrices.get("spot_colrow_to_microscope_colrow")
+        projective0 = transform_matrices[VisiumHDKeys.CYTASSIST_COLROW_TO_SPOT_COLROW]
+        projective1 = transform_matrices.get(VisiumHDKeys.SPOT_COLROW_TO_MICROSCOPE_COLROW)
         projective = projective0 if projective1 is None else projective1 @ projective0
         projective = projective / projective[2, 2]
         if _projective_matrix_is_affine(projective):
