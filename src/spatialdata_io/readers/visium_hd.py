@@ -70,7 +70,8 @@ def visium_hd(
         Path to directory containing the *10x Genomics* Visium HD output.
     dataset_id
         Unique identifier of the dataset, used to name the elements of the `SpatialData` object. If `None`, it is
-        inferred from the file name of the feature slice file.
+        inferred from the file name of the feature slice file. When nonempty, table names use the
+        format ``{{dataset_id}}_{{name}}_table``.
     filtered_counts_file
         It sets the value of `counts_file` to ``{vx.FILTERED_COUNTS_FILE!r}`` (when `True`) or to
         ``{vx.RAW_COUNTS_FILE!r}`` (when `False`).
@@ -168,6 +169,9 @@ def visium_hd(
     )
 
     filename_prefix, dataset_id = _get_filename_prefix(path, dataset_id)
+
+    def table_name(name: str) -> str:
+        return f"{dataset_id}_{name}_table" if dataset_id else name
 
     def load_image(path: Path, suffix: str, scale_factors: list[int] | None = None) -> None:
         _load_image(
@@ -344,14 +348,15 @@ def visium_hd(
             adata.obs[VisiumHDKeys.REGION_KEY] = shapes_name
             adata.obs[VisiumHDKeys.REGION_KEY] = adata.obs[VisiumHDKeys.REGION_KEY].astype("category")
 
-            tables[bin_size_str] = TableModel.parse(
+            bin_table_name = table_name(bin_size_str)
+            tables[bin_table_name] = TableModel.parse(
                 adata,
                 region=shapes_name,
                 region_key=str(VisiumHDKeys.REGION_KEY),
                 instance_key=str(VisiumHDKeys.INSTANCE_KEY),
             )
             if var_names_make_unique:
-                tables[bin_size_str].var_names_make_unique()
+                tables[bin_table_name].var_names_make_unique()
 
     # Integrate the segmentation data (skipped if segmentation files are not found)
     if cell_segmentation_files_exist:
@@ -371,7 +376,7 @@ def visium_hd(
         cell_adata_hd = cell_adata_hd[cell_shapes_gdf.index].copy()
 
         shapes[SHAPES_KEY_HD] = ShapesModel.parse(cell_shapes_gdf, transformations=transformations)
-        tables[VisiumHDKeys.CELL_SEG_KEY_HD] = TableModel.parse(
+        tables[table_name(VisiumHDKeys.CELL_SEG_KEY_HD)] = TableModel.parse(
             cell_adata_hd,
             region=SHAPES_KEY_HD,
             region_key="region",
@@ -403,7 +408,7 @@ def visium_hd(
             nucleus_adata_hd = nucleus_adata_hd[nucleus_shapes_gdf.index].copy()
 
             shapes[SHAPES_KEY_HD] = ShapesModel.parse(nucleus_shapes_gdf, transformations=transformations)
-            tables[VisiumHDKeys.NUCLEUS_SEG_KEY_HD] = TableModel.parse(
+            tables[table_name(VisiumHDKeys.NUCLEUS_SEG_KEY_HD)] = TableModel.parse(
                 nucleus_adata_hd,
                 region=SHAPES_KEY_HD,
                 region_key="region",
@@ -574,13 +579,14 @@ def visium_hd(
 
     if annotate_table_by_labels:
         for bin_size_str in bin_sizes:
+            bin_table_name = table_name(bin_size_str)
             shapes_name = dataset_id + "_" + bin_size_str
             # add labels layer (rasterized bins).
             labels_name = f"{dataset_id}_{bin_size_str}_labels"
             labels_element = rasterize_bins(
                 sdata,
                 bins=shapes_name,
-                table_name=bin_size_str,
+                table_name=bin_table_name,
                 row_key=VisiumHDKeys.ARRAY_ROW,
                 col_key=VisiumHDKeys.ARRAY_COL,
                 value_key=None,
@@ -588,7 +594,7 @@ def visium_hd(
             )
             sdata[labels_name] = labels_element
             rasterize_bins_link_table_to_labels(
-                sdata=sdata, table_name=bin_size_str, rasterized_labels_name=labels_name
+                sdata=sdata, table_name=bin_table_name, rasterized_labels_name=labels_name
             )
 
     return _set_reader_metadata(sdata, "visium_hd")

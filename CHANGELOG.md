@@ -25,6 +25,9 @@ Release notes for `v0.7.1` and earlier are available on the [Releases][] page.
 
 ### Changed
 
+- `visium_hd` uses `{dataset_id}_{name}_table` for bin, cell, and nucleus tables when the dataset has a
+  nonempty identifier. Update table lookups such as `sdata.tables["square_008um"]` accordingly.
+
 - Adopted the current `cookiecutter-scverse` template: `hatch`-managed test environments, `uv`-based CI and
   documentation builds, `mypy` type checking of `src` and `tests`, `biome`/`pyproject-fmt`/`zizmor` pre-commit hooks,
   and Dependabot updates.
