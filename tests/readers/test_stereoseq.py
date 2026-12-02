@@ -4,8 +4,11 @@ import h5py
 import numpy as np
 import pytest
 from anndata import AnnData
+from click.testing import CliRunner
+from spatialdata import read_zarr
 from spatialdata.models import get_table_keys
 
+from spatialdata_io.__main__ import stereoseq_wrapper
 from spatialdata_io._constants._constants import StereoseqKeys as SK
 from spatialdata_io.readers.stereoseq import stereoseq
 
@@ -70,3 +73,27 @@ def test_stereoseq_square_bin_element(stereoseq_path: Path, bins_as_squares: boo
         bins = sdata.points[name].compute()
         np.testing.assert_array_equal(bins[["x", "y"]], [[10, 30], [30, 50]])
     np.testing.assert_array_equal(bins.index, table.obs[SK.INSTANCE_KEY])
+
+
+def test_invalid_square_bin_name(stereoseq_path: Path) -> None:
+    with h5py.File(stereoseq_path / SK.TISSUECUT / "sample.gef", "r+") as f:
+        f[SK.GENE_EXP].move("bin20", "unknown_size")
+
+    assert "unknown_size_genes" in stereoseq(stereoseq_path, dataset_id="sample").points
+    with pytest.raises(ValueError, match="Cannot determine the square bin size.*'unknown_size'"):
+        stereoseq(stereoseq_path, dataset_id="sample", bins_as_squares=True)
+
+
+def test_stereoseq_cli_squares(stereoseq_path: Path, runner: CliRunner) -> None:
+    path = stereoseq_path / "squares.zarr"
+    result = runner.invoke(
+        stereoseq_wrapper,
+        ["--input", str(stereoseq_path), "--output", str(path), "--dataset-id", "sample", "--bins-as-squares"],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    sdata = read_zarr(path)
+    bins = sdata.shapes["bin20_genes"]
+    np.testing.assert_array_equal(bins.bounds, [[10, 30, 30, 50], [30, 50, 50, 70]])
+    np.testing.assert_array_equal(bins.index, sdata.tables["bin20_table"].obs[SK.INSTANCE_KEY])
