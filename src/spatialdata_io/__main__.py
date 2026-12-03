@@ -298,6 +298,13 @@ def mcmicro_wrapper(
     help="Optional argument to specify the path to the Vizgen postprocessing tool. [default: None]",
 )
 @click.option("--z-layers", type=int, default=3, help="Indices of the z-layers to consider. [default: 3]")
+@click.option(
+    "--polygon-z-layer",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Z-layer to load from the cell boundary polygons.",
+)
 @click.option("--region-name", type=str, default=None, help="Name of the ROI. [default: None]")
 @click.option("--slide-name", type=str, default=None, help="Name of the slide/run [default: None]")
 @click.option(
@@ -327,6 +334,7 @@ def merscope_wrapper(
     output: str,
     vpt_outputs: Path | str | dict[str, Any] | None = None,
     z_layers: int | list[int] | None = 3,
+    polygon_z_layer: int = 0,
     region_name: str | None = None,
     slide_name: str | None = None,
     backend: Literal["dask_image", "rioxarray"] | None = None,
@@ -344,6 +352,7 @@ def merscope_wrapper(
         input,
         vpt_outputs=vpt_outputs,
         z_layers=z_layers,
+        polygon_z_layer=polygon_z_layer,
         region_name=region_name,
         slide_name=slide_name,
         backend=backend,

@@ -328,6 +328,8 @@ def _get_polygons(
     geo_df = geopandas.read_parquet(boundaries_path)
     geo_df = geo_df.rename_geometry("geometry")
     geo_df = geo_df[geo_df[MerscopeKeys.Z_INDEX] == polygon_z_layer]
+    if geo_df.empty:
+        raise ValueError(f"No cell boundaries for polygon z-layer {polygon_z_layer} in {boundaries_path}.")
     geo_df = geo_df[geo_df.geometry.is_valid]  # Remove invalid geometries
     geo_df.geometry = geo_df.geometry.map(lambda x: MultiPolygon(x.geoms))
     geo_df.index = geo_df[MerscopeKeys.METADATA_CELL_KEY].astype(str)
