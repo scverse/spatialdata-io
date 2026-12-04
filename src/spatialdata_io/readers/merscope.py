@@ -99,6 +99,8 @@ def merscope(
     mosaic_images: bool = True,
     imread_kwargs: Mapping[str, Any] = MappingProxyType({}),
     image_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
+    *,
+    polygon_z_layer: int = 0,
 ) -> SpatialData:
     """Read *MERSCOPE* data from Vizgen.
 
@@ -148,6 +150,10 @@ def merscope(
         Keyword arguments to pass to the image reader.
     image_models_kwargs
         Keyword arguments to pass to the image models.
+    polygon_z_layer
+        Z-layer to load from the cell boundaries. Defaults to 0, which keeps one copy of boundaries
+        duplicated across layers in standard MERSCOPE output. Set this to the desired layer for a
+        VPT segmentation with distinct boundaries for each layer.
 
     Returns
     -------
@@ -216,7 +222,7 @@ def merscope(
 
     if cells_boundaries:
         if boundaries_path.exists():
-            shapes[f"{dataset_id}_polygons"] = _get_polygons(boundaries_path, transformations)
+            shapes[f"{dataset_id}_polygons"] = _get_polygons(boundaries_path, transformations, polygon_z_layer)
         else:
             logger.warning(f"Boundary file {boundaries_path} does not exist. Cell boundaries are not loaded.")
 
@@ -316,10 +322,14 @@ def _get_points(transcript_path: Path, transformations: dict[str, BaseTransforma
     return transcripts
 
 
-def _get_polygons(boundaries_path: Path, transformations: dict[str, BaseTransformation]) -> geopandas.GeoDataFrame:
+def _get_polygons(
+    boundaries_path: Path, transformations: dict[str, BaseTransformation], polygon_z_layer: int = 0
+) -> geopandas.GeoDataFrame:
     geo_df = geopandas.read_parquet(boundaries_path)
     geo_df = geo_df.rename_geometry("geometry")
-    geo_df = geo_df[geo_df[MerscopeKeys.Z_INDEX] == 0]  # Avoid duplicate boundaries on all z-levels
+    geo_df = geo_df[geo_df[MerscopeKeys.Z_INDEX] == polygon_z_layer]
+    if geo_df.empty:
+        raise ValueError(f"No cell boundaries for polygon z-layer {polygon_z_layer} in {boundaries_path}.")
     geo_df = geo_df[geo_df.geometry.is_valid]  # Remove invalid geometries
     geo_df.geometry = geo_df.geometry.map(lambda x: MultiPolygon(x.geoms))
     geo_df.index = geo_df[MerscopeKeys.METADATA_CELL_KEY].astype(str)
