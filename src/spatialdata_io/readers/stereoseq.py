@@ -13,7 +13,7 @@ import pandas as pd
 from dask_image.imread import imread
 from geopandas import GeoDataFrame, GeoSeries
 from scipy.sparse import coo_matrix
-from shapely import Polygon
+from shapely import Polygon, box
 from spatialdata import SpatialData
 from spatialdata.models import Image2DModel, PointsModel, ShapesModel, TableModel
 from tqdm import tqdm
@@ -36,6 +36,8 @@ def stereoseq(
     optional_tif: bool = False,
     imread_kwargs: Mapping[str, Any] = MappingProxyType({}),
     image_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
+    *,
+    bins_as_squares: bool = False,
 ) -> SpatialData:
     """Read *Stereo-seq* formatted dataset.
 
@@ -46,13 +48,18 @@ def stereoseq(
     dataset_id
         Dataset identifier. If not given will be determined automatically.
     read_square_bin
-        If True, will read the square bin ``{xx.GEF_FILE!r}`` file and build corresponding points element.
+        If True, read the square bin ``{xx.GEF_FILE!r}`` file and build the corresponding bin elements.
     optional_tif
         If True, will read ``{xx.TISSUE_TIF!r}`` files.
     imread_kwargs
         Keyword arguments passed to :func:`dask_image.imread.imread`.
     image_models_kwargs
         Keyword arguments passed to :class:`spatialdata.models.Image2DModel`.
+    bins_as_squares
+        Represent each square bin as a polygon. The default representation is points.
+        GEF coordinates give the upper-left corner. The bin group name gives the side length in coordinate units,
+        for example 20 for ``bin20``.
+        Only used when ``read_square_bin`` is True.
 
     Returns
     -------
@@ -215,15 +222,11 @@ def stereoseq(
     points = {}
 
     if read_square_bin:
-        # create points model using SquareBin.gef
+        # read the square bins from the GEF file
         path_squarebin = path / SK.TISSUECUT / squarebin_gef_filename[0]
         squarebin_gef = h5py.File(str(path_squarebin), "r")
 
         for i in squarebin_gef[SK.GENE_EXP].keys():
-            bin_attrs = dict(squarebin_gef[SK.GENE_EXP][i][SK.EXPRESSION].attrs)
-            # this is the center to center distance between bins and could be used to calculate the radius of the
-            # circles (or side of the square) to represent the bins as circles (squares)
-            bin_attrs[SK.RESOLUTION].item()
             # get gene info
             arr = squarebin_gef[SK.GENE_EXP][i][SK.FEATURE_KEY][:]
             df_gene = pd.DataFrame(arr, columns=[SK.FEATURE_KEY, SK.OFFSET, SK.COUNT])
@@ -255,7 +258,7 @@ def stereoseq(
             points_coords.reset_index(inplace=True, drop=True)
             points_coords["bin_id"] = points_coords.index
 
-            name_points_element = f"{i}_genes"
+            name_bin_element = f"{i}_genes"
             name_table_element = f"{i}_table"
             index_to_bin_id = pd.merge(
                 df_points[[SK.COORD_X, SK.COORD_Y]],
@@ -265,7 +268,7 @@ def stereoseq(
                 validate="many_to_one",
             )
 
-            obs = pd.DataFrame({SK.INSTANCE_KEY: points_coords.index, SK.REGION_KEY: name_points_element})
+            obs = pd.DataFrame({SK.INSTANCE_KEY: points_coords.index, SK.REGION_KEY: name_bin_element})
             obs[SK.REGION_KEY] = obs[SK.REGION_KEY].astype("category")
 
             expression = coo_matrix(
@@ -280,11 +283,20 @@ def stereoseq(
             ).tocsr()
 
             points_coords.drop(columns=["bin_id"], inplace=True)
-            # it would be more natural to use shapes, but for performance reasons we use points
-            points_element = PointsModel.parse(
-                points_coords,
-                coordinates={"x": SK.COORD_X, "y": SK.COORD_Y},
-            )
+            if bins_as_squares:
+                match = re.fullmatch(r"bin(0*[1-9][0-9]*)", i)
+                if match is None:
+                    raise ValueError(f"Cannot determine the square bin size from GEF group name {i!r}.")
+                side = int(match[1])
+                x = points_coords[SK.COORD_X].to_numpy(dtype=float)
+                y = points_coords[SK.COORD_Y].to_numpy(dtype=float)
+                geometry = box(x, y, x + side, y + side)
+                shapes[name_bin_element] = ShapesModel.parse(GeoDataFrame(geometry=geometry, index=points_coords.index))
+            else:
+                points[name_bin_element] = PointsModel.parse(
+                    points_coords,
+                    coordinates={"x": SK.COORD_X, "y": SK.COORD_Y},
+                )
 
             # add more gene info to var
             df_gene = df_gene.set_index(SK.FEATURE_KEY)
@@ -294,13 +306,12 @@ def stereoseq(
 
             table = TableModel.parse(
                 adata,
-                region=name_points_element,
+                region=name_bin_element,
                 region_key=SK.REGION_KEY.value,
                 instance_key=SK.INSTANCE_KEY.value,
             )
 
             tables[name_table_element] = table
-            points[name_points_element] = points_element
 
     # add cell border shapes element
     cell_coordinates = [x for i in range(1, 33) for x in ("x_" + str(i), "y_" + str(i))]
