@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 import pytest
+import tifffile
 from click.testing import CliRunner
 from pytest_mock import MockerFixture
 from spatialdata import match_table_to_element, read_zarr
@@ -14,12 +15,26 @@ from spatialdata.models import get_table_keys
 from spatialdata_io.__main__ import xenium_wrapper
 from spatialdata_io.readers.xenium import (
     _cell_id_str_from_prefix_suffix_uint32_reference,
+    _get_images,
     _warn_if_scaled_protein,
     cell_id_str_from_prefix_suffix_uint32,
     prefix_suffix_uint32_from_cell_id_str,
     xenium,
 )
 from tests._utils import skip_if_below_python_version
+
+
+@pytest.mark.parametrize("channels", [["DAPI"], ["DAPI", "membrane", "RNA", "dummy"]])
+def test_xenium_images_keep_input_channel_count(tmp_path: Path, channels: list[str]) -> None:
+    # A source channel named "dummy" is still an actual input channel.
+    for i in range(len(channels)):
+        tifffile.imwrite(tmp_path / f"channel-{i}.ome.tif", np.full((5, 6), i, dtype=np.uint8))
+
+    filename = "channel-0.ome.tif" if len(channels) == 1 else "channel-*.ome.tif"
+    image = _get_images(tmp_path, filename, image_models_kwargs={"c_coords": channels})
+    assert image.sizes["c"] == len(channels)
+    assert image.coords["c"].values.tolist() == channels
+    assert image[:, 0, 0].values.tolist() == list(range(len(channels)))
 
 
 def test_cell_id_str_from_prefix_suffix_uint32() -> None:
