@@ -1148,7 +1148,7 @@ def xenium_aligned_image(
     image = imread(image_path, **imread_kwargs)
 
     # Depending on the version of pipeline that was used, some images have shape (1, y, x, 3) and others (3, y, x) or
-    # (4, y, x).
+    # (4, y, x). Planar (non-interleaved) RGB(A) OME-TIFFs, with OME axes SYX, read as (1, 3, y, x) or (1, 4, y, x).
     # since y and x are always different from 1, let's differentiate from the two cases here, independently of the
     # pipeline version.
     # Note that a more robust approach is to look at the xml metadata in the ome.tif; we should use this in a future PR.
