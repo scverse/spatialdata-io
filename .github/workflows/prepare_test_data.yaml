@@ -83,7 +83,7 @@ jobs:
           # -------
           # we received written permission to make the following dataset public and integrate it in the CI system of spatialdata-io
           # Spatial Genomics seqFISH v2
-          curl -fsSLO https://s3.embl.de/spatialdata/raw_data/seqfish-2-test-dataset.zip
+          curl -fsSLO https://exampledata.scverse.org/spatialdata/raw_data/seqfish-2-test-dataset.zip
 
           # -------
           # MACSima OMAP datasets are licensed as CC BY 4.0
@@ -125,7 +125,7 @@ jobs:
           done
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: data
           path: ./data
