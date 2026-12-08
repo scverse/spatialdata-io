@@ -75,8 +75,8 @@ def visium_hd(
         It sets the value of `counts_file` to ``{vx.FILTERED_COUNTS_FILE!r}`` (when `True`) or to
         ``{vx.RAW_COUNTS_FILE!r}`` (when `False`).
     load_segmentations_only
-        If `True`, only the segmented cell boundaries and their associated counts will be loaded. All binned data
-        will be skipped. If `False`, only the binned data will be loaded (which is consistent with legacy behavior).
+        If `True`, skip binned data and load segmentation data when available. If `False`, load binned data
+        as well as any available segmentations.
         If `None` (default), it will be equivalent to `False`, but a deprecation warning will be raised to inform users that
         in future releases the default value will be changed to `True`. To avoid the warning, explicitly set this parameter to
         `False` or `True`.
