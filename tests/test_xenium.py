@@ -468,4 +468,4 @@ def test_aligned_he_image_planar_or_interleaved(tmp_path: Path, planar: bool) ->
         tifffile.imwrite(path, np.moveaxis(rgb, 0, -1), ome=True, photometric="rgb")
     he = xenium_aligned_image(path, None)
     assert list(he.coords["c"].values) == ["r", "g", "b"]
-    np.testing.assert_array_equal(np.asarray(he.transpose("c", "y", "x").data), rgb)
+    np.testing.assert_array_equal(np.asarray(he.data), rgb)
