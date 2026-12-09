@@ -173,7 +173,7 @@ def test_x_holds_genes_and_table_controls_the_controls(atera_path: Path, region:
     assert adata.obs["n_genes"].tolist() == [1, 2, 2, 2]
     assert read_table_for_cells(atera_path, cell_ids=CELL_IDS).var_names.tolist() == ["GENE_A", "GENE_B"]
     assert issparse(controls.X)
-    assert controls.X.dtype == adata.X.dtype  # as stored
+    assert cast(csr_matrix, controls.X).dtype == cast(csr_matrix, adata.X).dtype  # as stored
     assert cast(csr_matrix, controls.X).toarray()[:, 0].tolist() == NEG_COUNTS
     assert controls.var_names.tolist() == ["NEG_1"]
     assert controls.var["feature_types"].tolist() == ["Negative Control Probe"]
@@ -251,7 +251,7 @@ def test_chunked_tile_reads_match_whole_tile(tmp_path: Path) -> None:
     _write_atera_dataset(tmp_path, {"0,0": 7}, ["0,0"], ids={})
     feature_names = ["GENE_A", "GENE_B"]
     root = zarr.open_group(zarr.storage.ZipStore(tmp_path / AteraKeys.TRANSCRIPTS_FILE, read_only=True), mode="r")
-    grid = root.get_group("grid")
+    grid = common._get_group(root, "grid")
     whole = _read_transcript_tile(grid, "0,0", feature_names)
     # GENE_A owns rows 0-2 and GENE_B rows 3-6, so the 2-row chunks straddle the gene boundary.
     parts = [_read_transcript_tile(grid, "0,0", feature_names, a, b) for a, b in _tile_row_ranges(7, 2)]
@@ -473,12 +473,12 @@ def test_short_trailing_vlen_chunk_is_padded(tmp_path: Path, pipeline: str) -> N
         # 10x's writer stores only the 2 items of the trailing chunk; zarr reads it at the nominal size of 3
         path = zip_with_trailing_chunk(["dd", "e"])
         with pytest.raises(ValueError, match="reshape"):
-            zarr.open_group(zarr.storage.ZipStore(path, read_only=True), mode="r").get_array("s")[:]
+            common._get_array(zarr.open_group(zarr.storage.ZipStore(path, read_only=True), mode="r"), "s")[:]
         with common._open_zip(path) as group:
-            assert np.asarray(group.get_array("s")[:]).tolist() == ["a", "bb", "ccc", "dd", "e"]
+            assert np.asarray(common._get_array(group, "s")[:]).tolist() == ["a", "bb", "ccc", "dd", "e"]
         path = zip_with_trailing_chunk(["dd"])  # one item short: corrupt, not padded
         with common._open_zip(path) as group, pytest.raises(ValueError, match="reshape"):
-            group.get_array("s")[:]
+            common._get_array(group, "s")[:]
 
 
 def test_atera_reads_3d_morphology_with_default_kwargs(atera_path: Path) -> None:
