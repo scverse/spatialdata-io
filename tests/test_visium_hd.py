@@ -139,30 +139,32 @@ def test_visium_hd_data_integrity(params: dict[str, bool]) -> None:
 
     # --- SEGMENTATION CHECKS (loaded in all modes if present) ---
     # TODO: Update placeholder values with actual data from your test dataset
-    assert VisiumHDKeys.CELL_SEG_KEY_HD in sdata.tables
-    assert f"{DATASET_ID}_{VisiumHDKeys.CELL_SEG_KEY_HD}" in sdata.shapes
-    cell_table = sdata.tables[VisiumHDKeys.CELL_SEG_KEY_HD]
+    cell_name = f"{DATASET_ID}_{VisiumHDKeys.CELL_SEG_KEY_HD}"
+    assert f"{cell_name}_table" in sdata.tables
+    assert cell_name in sdata.shapes
+    cell_table = sdata.tables[f"{cell_name}_table"]
     assert cell_table.shape == (612, 32285)
     assert "cellid_000000001-1" in cell_table.obs_names
 
+    nucleus_name = f"{DATASET_ID}_{VisiumHDKeys.NUCLEUS_SEG_KEY_HD}"
     if params["load_nucleus_segmentations"]:
-        assert VisiumHDKeys.NUCLEUS_SEG_KEY_HD in sdata.tables
-        assert f"{DATASET_ID}_{VisiumHDKeys.NUCLEUS_SEG_KEY_HD}" in sdata.shapes
-        nuc_table = sdata.tables[VisiumHDKeys.NUCLEUS_SEG_KEY_HD]
+        assert f"{nucleus_name}_table" in sdata.tables
+        assert nucleus_name in sdata.shapes
+        nuc_table = sdata.tables[f"{nucleus_name}_table"]
         assert nuc_table.shape == (950, 32285)
     else:
-        assert VisiumHDKeys.NUCLEUS_SEG_KEY_HD not in sdata.tables
+        assert f"{nucleus_name}_table" not in sdata.tables
 
     # --- BINNED DATA CHECKS ---
     if params["load_segmentations_only"]:
-        assert "square_002um" not in sdata.tables
+        assert f"{DATASET_ID}_square_002um_table" not in sdata.tables
     else:
-        assert "square_008um" in sdata.tables
-        table = sdata.tables["square_008um"]
+        shape_name = f"{DATASET_ID}_square_008um"
+        assert f"{shape_name}_table" in sdata.tables
+        table = sdata.tables[f"{shape_name}_table"]
         assert table.shape == (20830, 32285)
         assert "s_008um_00118_00105-1" in table.obs_names
 
-        shape_name = f"{DATASET_ID}_square_008um"
         labels_name = f"{shape_name}_labels"
         if params["annotate_table_by_labels"]:
             assert labels_name in sdata.labels
