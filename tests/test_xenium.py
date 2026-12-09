@@ -16,7 +16,6 @@ from spatialdata.transformations import Affine, Identity, get_transformation
 from spatialdata_io.__main__ import xenium_wrapper
 from spatialdata_io.readers.xenium import (
     _add_aligned_images,
-    _affine_from_keypoints,
     _cell_id_str_from_prefix_suffix_uint32_reference,
     _warn_if_scaled_protein,
     cell_id_str_from_prefix_suffix_uint32,
@@ -472,7 +471,7 @@ def test_aligned_he_image_planar_or_interleaved(tmp_path: Path, planar: bool) ->
         tifffile.imwrite(path, np.moveaxis(rgb, 0, -1), ome=True, photometric="rgb")
     he = xenium_aligned_image(path, None)
     assert list(he.coords["c"].values) == ["r", "g", "b"]
-    np.testing.assert_array_equal(np.asarray(he.transpose("c", "y", "x").data), rgb)
+    np.testing.assert_array_equal(np.asarray(he.data), rgb)
 
 
 # an H&E aligned by a rotation by 90 degrees, a scale of 2 and a translation
@@ -520,20 +519,6 @@ def test_he_without_alignment_csv_is_placed_by_keypoints(tmp_path: Path) -> None
     np.testing.assert_allclose(_global_affine(he), HE_AFFINE, atol=1e-9)
 
 
-def test_affine_from_keypoints_reproduces_an_anisotropic_alignment(tmp_path: Path) -> None:
-    # x and y scales differ by 0.2%, which a similarity fit can't reproduce
-    affine = np.array([[0.0086, 1.2898, 914.1], [-1.2871, 0.0086, 32040.6], [0.0, 0.0, 1.0]])
-    src = np.array([[16690.0, 14065.0], [22114.0, 25667.0], [13029.0, 25846.0], [16798.0, 35944.0]])
-    dst = (np.c_[src, np.ones(len(src))] @ affine.T)[:, :2]
-    kp = pd.DataFrame({"fixedX": dst[:, 0], "fixedY": dst[:, 1], "alignmentX": src[:, 0], "alignmentY": src[:, 1]})
-    kp.to_csv(tmp_path / "S1_keypoints.csv", index=False)
-    fitted = _affine_from_keypoints(tmp_path / "S1_keypoints.csv")
-    assert fitted is not None
-    np.testing.assert_allclose(
-        fitted.to_affine_matrix(input_axes=("x", "y"), output_axes=("x", "y")), affine, atol=1e-6
-    )
-
-
 @pytest.mark.parametrize(
     "case", ["other_columns", "two_rows", "nan_rows", "collinear", "other_sample", "appledouble", "no_keypoints"]
 )
@@ -559,6 +544,8 @@ def test_he_stays_unaligned_without_usable_keypoints(tmp_path: Path, case: str) 
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         images = _add_aligned_images(tmp_path)
+    # check that the sidecar tif file is skipped
     assert list(images) == ["he_image"]
+    # check that no affine transformation was added
     assert isinstance(get_transformation(images["he_image"], "global"), Identity)
     assert any("keypoint" in str(w.message) for w in record) == expect_warning

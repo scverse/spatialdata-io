@@ -19,6 +19,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Typing :: Typed",
 ]
 dynamic = [
@@ -63,6 +64,9 @@ dev = [
 ]
 test = [
   "coverage>=7.10",
+  # This beta has no upper bound on numpy, so with pre-releases allowed the resolver falls back to it
+  # whenever numpy is newer than what current numba releases support, and it breaks at import time.
+  "numba!=0.63.0b1",
   # https://github.com/scverse/spatialdata-io/issues/334
   "pyarrow!=22",
   "pytest",
@@ -186,11 +190,11 @@ testpaths = [ "tests" ]
 xfail_strict = true
 
 [tool.coverage]
+run.source = [ "spatialdata_io" ]
 run.omit = [
   "**/test_*.py",
 ]
 run.patch = [ "subprocess" ]
-run.source = [ "spatialdata_io" ]
 
 [tool.cruft]
 skip = [
