@@ -1122,8 +1122,9 @@ def _add_aligned_images(
 def _affine_from_keypoints(kp_file: Path) -> Affine | None:
     """Least-squares affine from Xenium Explorer keypoints (``alignmentX/Y`` -> ``fixedX/Y``), or None with a warning.
 
-    The alignment CSV that Xenium Explorer writes is this fit. A full affine, because a similarity fit leaves about 22 px
-    of error on scans with 0.2% anisotropy.
+    The alignment CSV that Xenium Explorer writes is this fit. A full affine rather than a similarity, because the x and y can differ slightly.
+
+    For example, testing on data with 0.2% anisotropy showed differences of up to 22 px between a similarity fit and a full affine fit.
     """
     if not kp_file.is_file():
         return None
