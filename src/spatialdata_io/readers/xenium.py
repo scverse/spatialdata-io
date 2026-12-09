@@ -38,6 +38,7 @@ from spatialdata.models import (
     ShapesModel,
     TableModel,
 )
+from spatialdata.transformations import set_transformation
 from spatialdata.transformations.transformations import Affine, Identity, Scale, Translation
 from xarray import DataArray, DataTree
 
@@ -50,7 +51,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from anndata import AnnData
-    from spatialdata._types import ArrayLike
+    from numpy.typing import NDArray
+    from spatialdata.transformations import BaseTransformation
 
 __all__ = ["xenium", "xenium_aligned_image", "xenium_explorer_selection"]
 
@@ -459,7 +461,7 @@ def xenium(
 
     # --- read elements ---
     polygons = {}
-    labels = {}
+    labels: dict[str, DataArray | DataTree] = {}
     points = {}
     images = {}
 
@@ -526,7 +528,11 @@ def xenium(
     return _set_reader_metadata(sdata, "xenium")
 
 
-def _assert_arrays_equal_sampled(a: ArrayLike, b: ArrayLike, n: int = 1000) -> None:
+def _assert_arrays_equal_sampled(
+    a: np.ndarray | pd.api.extensions.ExtensionArray,
+    b: np.ndarray | pd.api.extensions.ExtensionArray,
+    n: int = 1000,
+) -> None:
     """Assert two arrays are equal by checking a random sample of entries."""
     assert len(a) == len(b), f"Array lengths differ: {len(a)} != {len(b)}"
     idx = np.random.default_rng(0).choice(len(a), size=min(n, len(a)), replace=False)
@@ -1082,6 +1088,8 @@ def _add_aligned_images(
     ome_tif_files = list(path.glob("*.ome.tif"))
     csv_files = list(path.glob("*.csv"))
     for file in ome_tif_files:
+        if file.name.startswith("._"):  # macOS sidecar files
+            continue
         element_name = None
         for suffix in [
             XeniumKeys.ALIGNED_HE_IMAGE_SUFFIX,
@@ -1102,8 +1110,40 @@ def _add_aligned_images(
 
             # parse the image
             image = xenium_aligned_image(file, alignment_file, imread_kwargs, image_models_kwargs)
+            if alignment_file is None and element_name == "he_image":
+                keypoints = file.with_name(file.name.removesuffix(XeniumKeys.ALIGNED_HE_IMAGE_SUFFIX) + "keypoints.csv")
+                affine = _affine_from_keypoints(keypoints)
+                if affine is not None:
+                    set_transformation(image, affine, "global")
             images[element_name] = image
     return images
+
+
+def _affine_from_keypoints(kp_file: Path) -> Affine | None:
+    """Least-squares affine from Xenium Explorer keypoints (``alignmentX/Y`` -> ``fixedX/Y``), or None with a warning.
+
+    The alignment CSV that Xenium Explorer writes is this fit. A full affine rather than a similarity, because the x and y can differ slightly.
+
+    For example, testing on data with 0.2% anisotropy showed differences of up to 22 px between a similarity fit and a full affine fit.
+    """
+    if not kp_file.is_file():
+        return None
+    columns = ["fixedX", "fixedY", "alignmentX", "alignmentY"]
+    kp = pd.read_csv(kp_file)
+    if not set(columns) <= set(kp.columns):
+        warnings.warn(f"{kp_file.name}: expected columns {columns}, found {list(kp.columns)}.", stacklevel=2)
+        return None
+    xy = kp[columns].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    xy = xy[np.isfinite(xy).all(axis=1)]
+    if len(xy) < 3:
+        warnings.warn(f"{kp_file.name}: {len(xy)} finite keypoints, at least 3 are needed.", stacklevel=2)
+        return None
+    coef, _, rank, _ = np.linalg.lstsq(np.c_[xy[:, 2:], np.ones(len(xy))], xy[:, :2], rcond=None)
+    if rank < 3:
+        warnings.warn(f"{kp_file.name}: the keypoints are collinear, so they fix no affine.", stacklevel=2)
+        return None
+    logging.info(f"Placed the H&E image by an affine fit to {kp_file.name} (no alignment CSV).")
+    return Affine(np.r_[coef.T, [[0.0, 0.0, 1.0]]], input_axes=("x", "y"), output_axes=("x", "y"))
 
 
 def xenium_aligned_image(
@@ -1148,7 +1188,7 @@ def xenium_aligned_image(
     image = imread(image_path, **imread_kwargs)
 
     # Depending on the version of pipeline that was used, some images have shape (1, y, x, 3) and others (3, y, x) or
-    # (4, y, x).
+    # (4, y, x). Planar (non-interleaved) RGB(A) OME-TIFFs, with OME axes SYX, read as (1, 3, y, x) or (1, 4, y, x).
     # since y and x are always different from 1, let's differentiate from the two cases here, independently of the
     # pipeline version.
     # Note that a more robust approach is to look at the xml metadata in the ome.tif; we should use this in a future PR.
@@ -1158,9 +1198,12 @@ def xenium_aligned_image(
     if dims is None:
         if len(image.shape) == 4:
             assert image.shape[0] == 1
-            assert image.shape[-1] == 3
             image = image.squeeze(0)
-            dims = ("y", "x", "c")
+            if image.shape[-1] in [3, 4]:
+                dims = ("y", "x", "c")
+            else:
+                assert image.shape[0] in [3, 4]
+                dims = ("c", "y", "x")
         else:
             assert len(image.shape) == 3
             assert image.shape[0] in [3, 4]
@@ -1174,6 +1217,7 @@ def xenium_aligned_image(
         for dim in to_squeeze:
             image = image.squeeze(dim)
 
+    transformation: BaseTransformation
     if alignment_file is None:
         transformation = Identity()
     else:
@@ -1280,7 +1324,9 @@ def _parse_version_of_xenium_analyzer(
         return None
 
 
-def _cell_id_str_from_prefix_suffix_uint32_reference(cell_id_prefix: ArrayLike, dataset_suffix: ArrayLike) -> ArrayLike:
+def _cell_id_str_from_prefix_suffix_uint32_reference(
+    cell_id_prefix: NDArray[np.integer[Any]], dataset_suffix: NDArray[np.integer[Any]]
+) -> NDArray[np.str_]:
     """Reference implementation of cell_id_str_from_prefix_suffix_uint32.
 
     Readable but slow for large arrays due to Python-level string operations.
@@ -1305,7 +1351,9 @@ def _cell_id_str_from_prefix_suffix_uint32_reference(cell_id_prefix: ArrayLike, 
     return np.array(cell_id_str)
 
 
-def cell_id_str_from_prefix_suffix_uint32(cell_id_prefix: ArrayLike, dataset_suffix: ArrayLike) -> ArrayLike:
+def cell_id_str_from_prefix_suffix_uint32(
+    cell_id_prefix: NDArray[np.integer[Any]], dataset_suffix: NDArray[np.integer[Any]]
+) -> NDArray[np.str_]:
     """Convert cell ID prefix/suffix uint32 pairs to the Xenium string representation.
 
     Each uint32 prefix is converted to 8 hex nibbles, each mapped to a character
@@ -1313,14 +1361,14 @@ def cell_id_str_from_prefix_suffix_uint32(cell_id_prefix: ArrayLike, dataset_suf
 
     See https://www.10xgenomics.com/support/software/xenium-onboard-analysis/latest/analysis/xoa-output-zarr#cellID
     """
-    cell_id_prefix = np.asarray(cell_id_prefix, dtype=np.uint32)
+    cell_id_prefix_uint32 = np.asarray(cell_id_prefix, dtype=np.uint32)
     dataset_suffix = np.asarray(dataset_suffix)
 
     # Extract 8 hex nibbles (4 bits each) from each uint32, most significant first.
     # Each nibble maps to a character: 0->'a', 1->'b', ..., 9->'j', 10->'k', ..., 15->'p'.
     # Leading zero nibbles become 'a', equivalent to rjust(8, 'a') padding.
     shifts = np.array([28, 24, 20, 16, 12, 8, 4, 0], dtype=np.uint32)
-    nibbles = (cell_id_prefix[:, np.newaxis] >> shifts) & 0xF
+    nibbles = (cell_id_prefix_uint32[:, np.newaxis] >> shifts) & 0xF
     char_codes = (nibbles + ord("a")).astype(np.uint8)
 
     # View the (n, 8) uint8 array as n byte-strings of length 8
@@ -1331,8 +1379,8 @@ def cell_id_str_from_prefix_suffix_uint32(cell_id_prefix: ArrayLike, dataset_suf
 
 
 def prefix_suffix_uint32_from_cell_id_str(
-    cell_id_str: ArrayLike,
-) -> tuple[ArrayLike, ArrayLike]:
+    cell_id_str: NDArray[np.str_],
+) -> tuple[NDArray[np.uint32], NDArray[np.integer[Any]]]:
     # parse the string into the prefix and suffix
     cell_id_prefix_str, dataset_suffix = zip(*[x.split("-") for x in cell_id_str], strict=False)
     dataset_suffix_int = [int(x) for x in dataset_suffix]
