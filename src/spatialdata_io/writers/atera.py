@@ -123,10 +123,10 @@ def write_atera_cell_feature_matrix(
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
             obs_manifest = _write_dataframe(
-                root, str(AteraKeys.OBS_GROUP), obs, "barcode", obs_colors, chunk_size, compressor
+                root, str(AteraKeys.OBS_GROUP), obs, str(AteraKeys.BARCODE), obs_colors, chunk_size, compressor
             )
             var_manifest = _write_dataframe(
-                root, str(AteraKeys.VAR_GROUP), var, "feature_id", var_colors, chunk_size, compressor
+                root, str(AteraKeys.VAR_GROUP), var, str(AteraKeys.FEATURE_ID), var_colors, chunk_size, compressor
             )
             obsm = _embeddings(table.obsm, n_obs, "obsm")
             obsm_manifest = _write_embeddings(root, str(AteraKeys.OBSM_GROUP), obsm, chunk_size, compressor)
@@ -208,8 +208,8 @@ def _colors(table: AnnData, df: pd.DataFrame) -> dict[str, np.ndarray]:
 
 def _prepare_obs(table: AnnData) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
     obs = cast(pd.DataFrame, table.obs).reset_index(drop=True)
-    if "barcode" not in obs.columns:
-        obs.insert(0, "barcode", table.obs.index.astype(str))
+    if str(AteraKeys.BARCODE) not in obs.columns:
+        obs.insert(0, str(AteraKeys.BARCODE), table.obs.index.astype(str))
     obs = obs.drop(columns=[c for c in obs.columns if c in _TABLE_ONLY_OBS])
     if str(AteraKeys.CELL_ID) not in obs.columns:
         raise ValueError(f"The table's obs must have a {AteraKeys.CELL_ID!r} column.")
@@ -220,8 +220,8 @@ def _prepare_obs(table: AnnData) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
 
 def _prepare_var(table: AnnData) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
     var = cast(pd.DataFrame, table.var).reset_index(drop=True)
-    if "feature_id" not in var.columns:
-        var.insert(0, "feature_id", table.var.index.astype(str))
+    if str(AteraKeys.FEATURE_ID) not in var.columns:
+        var.insert(0, str(AteraKeys.FEATURE_ID), table.var.index.astype(str))
     for required in (str(AteraKeys.FEATURE_NAME), str(AteraKeys.VAR_FEATURE_TYPE)):
         if required not in var.columns:
             raise ValueError(f"The table's var must have a {required!r} column.")
@@ -306,11 +306,13 @@ def _write_dataframe(
                 {"encoding-type": "categorical", "encoding-version": "0.2.0", "ordered": bool(col.cat.ordered)}
             )
             codes_dtype = _codes_dtype(k)
-            _write_1d(cat_group, "codes", col.cat.codes.to_numpy().astype(codes_dtype), chunk_size, compressor)
+            _write_1d(
+                cat_group, str(AteraKeys.CODES), col.cat.codes.to_numpy().astype(codes_dtype), chunk_size, compressor
+            )
             if column in colors:
-                _write_1d(cat_group, "color", colors[column], chunk_size, compressor)
+                _write_1d(cat_group, str(AteraKeys.COLOR), colors[column], chunk_size, compressor)
             categories = col.cat.categories.astype(str).to_numpy(dtype=object)
-            _write_1d(cat_group, "categories", categories, chunk_size, compressor)
+            _write_1d(cat_group, str(AteraKeys.CATEGORIES), categories, chunk_size, compressor)
         else:
             _write_1d(group, column, col.to_numpy(), chunk_size, compressor)
         manifest.append(_descriptor(column, col))
@@ -422,17 +424,17 @@ def _write_x(
         csc.sort_indices()
         group.attrs.update({"encoding-type": "csc_matrix", "encoding-version": "0.1.0", "shape": [n_obs, n_var]})
         nnz_chunks = (max(min(csc.nnz, chunk_size), 1),)
-        _create(group, "data", _to_int32_counts(csc.data), nnz_chunks, compressor, _ANNDATA_ARRAY)
-        _create(group, "indices", csc.indices.astype(np.int64), nnz_chunks, compressor, _ANNDATA_ARRAY)
+        _create(group, str(AteraKeys.X_DATA), _to_int32_counts(csc.data), nnz_chunks, compressor, _ANNDATA_ARRAY)
+        _create(group, str(AteraKeys.X_INDICES), csc.indices.astype(np.int64), nnz_chunks, compressor, _ANNDATA_ARRAY)
         indptr_chunks = (max(min(n_var + 1, chunk_size), 1),)
-        _create(group, "indptr", csc.indptr.astype(np.int64), indptr_chunks, compressor, _ANNDATA_ARRAY)
+        _create(group, str(AteraKeys.X_INDPTR), csc.indptr.astype(np.int64), indptr_chunks, compressor, _ANNDATA_ARRAY)
         return
 
     group.attrs.update({"encoding-type": "csr_matrix", "encoding-version": "0.1.0", "shape": [n_obs, n_var]})
     workers = _n_workers(n_threads)
     streams = {
-        "data": _ChunkStream(zf, "data", np.int32, chunk_size, compressor),
-        "indices": _ChunkStream(zf, "indices", np.int64, chunk_size, compressor),
+        str(AteraKeys.X_DATA): _ChunkStream(zf, str(AteraKeys.X_DATA), np.int32, chunk_size, compressor),
+        str(AteraKeys.X_INDICES): _ChunkStream(zf, str(AteraKeys.X_INDICES), np.int64, chunk_size, compressor),
     }
     indptr = [np.zeros(1, dtype=np.int64)]
     nnz = 0
@@ -449,8 +451,8 @@ def _write_x(
             indptr.append(block.indptr[1:].astype(np.int64) - start + nnz)
             nnz += stop - start
             rows += block.shape[0]
-            streams["data"].append(_to_int32_counts(block.data[start:stop]))
-            streams["indices"].append(block.indices[start:stop].astype(np.int64))
+            streams[str(AteraKeys.X_DATA)].append(_to_int32_counts(block.data[start:stop]))
+            streams[str(AteraKeys.X_INDICES)].append(block.indices[start:stop].astype(np.int64))
         for stream in streams.values():
             stream.finish()
     if rows != n_obs:
@@ -458,12 +460,12 @@ def _write_x(
 
     # Metadata only: the chunk entries were already streamed into the zip.
     chunk = chunk_size if nnz >= chunk_size else max(nnz, 1)
-    for name, dtype in (("data", np.int32), ("indices", np.int64)):
+    for name, dtype in ((str(AteraKeys.X_DATA), np.int32), (str(AteraKeys.X_INDICES), np.int64)):
         arr = group.create_array(name, shape=(nnz,), dtype=dtype, chunks=(chunk,), compressors=compressor)
         arr.attrs.update(_ANNDATA_ARRAY)
     _create(
         group,
-        "indptr",
+        str(AteraKeys.X_INDPTR),
         np.concatenate(indptr),
         (max(min(n_obs + 1, chunk_size), 1),),
         compressor,

@@ -213,10 +213,12 @@ class AteraKeys(ModeEnum):
     UNS_MANIFEST = "cell_feature_matrix_attrs"
 
     # obs / cell identifiers
+    BARCODE = "barcode"
     CELL_ID = "cell_id"
     LABEL_ID = "label_id"
     CENTROID_X = "centroid_column"
     CENTROID_Y = "centroid_row"
+    # not used at the moment
     CELL_AREA = "cell_area"
 
     # var / features
