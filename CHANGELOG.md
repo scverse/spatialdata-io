@@ -22,6 +22,8 @@ Release notes for `v0.7.1` and earlier are available on the [Releases][] page.
   `cell_feature_matrix.zarr.zip` in the layout of the public Atera bundles (Zarr v2, `.zattrs` manifest,
   categorical groups, CSR/CSC `X`); reading a bundle with `atera` and writing it back reproduces the file's
   tree, dtypes, values and attrs. `X` is streamed in row blocks, so lazy tables are never materialised.
+  An existing output file is only replaced with `overwrite=True`, and a `barcode`/`feature_id` column that
+  disagrees with `obs_names`/`var_names` triggers a warning.
   `atera` keeps categorical colors and the manifest's clusterings/annotations in `table.uns` for this.
 - `atera_to_parquet` converter: writes an Atera bundle's `transcripts.zarr.zip` to a `proseg`-compatible
   `transcripts.parquet` (readable via `proseg --xenium`), streaming one spatial tile at a time.

@@ -1,16 +1,25 @@
 """Write a *10x Genomics Atera* ``cell_feature_matrix.zarr.zip``.
 
-The layout reproduces the public ``Atera_v1_WTA_Kidney_non_diseased_FFPE_outs`` bundle (which follows the
-"cell feature anndata" RFC): a Zarr v2 store serialised as an (uncompressed, since every chunk is already
-Blosc-compressed) ZIP archive, with the root ``.zattrs`` manifest and the standard AnnData
-``encoding-type``/``encoding-version``/``_index``/``column-order`` attrs, so that ``anndata.io.read_elem``
-(and hence `spatialdata_io.atera`) reads it back unchanged.
+The layout reproduces the public ``Atera_v1_WTA_Kidney_non_diseased_FFPE_outs`` bundle, whose format is
+documented at
+https://www.10xgenomics.com/support/software/atera-onboard-analysis/latest/analysis/output-understanding-outputs:
+a Zarr v2 store serialised as an (uncompressed, since every chunk is already Blosc-compressed) ZIP archive, with
+the root ``.zattrs`` manifest and the standard AnnData ``encoding-type``/``encoding-version``/``_index``/
+``column-order`` attrs, so that ``anndata.io.read_elem`` (and hence `spatialdata_io.atera`) reads it back
+unchanged.
+
+The format is hardcoded: the manifest schema version (`_SCHEMA_VERSION`) and the AnnData on-disk encoding
+versions of each element type (the ``_ANNDATA_*`` constants below) are pinned to what that bundle uses, so only
+this one version of the Atera cell feature matrix is supported. The manifest itself is assembled in
+`_build_manifest`.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import warnings
 import zipfile
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -35,13 +44,25 @@ if TYPE_CHECKING:
 
 __all__ = ["write_atera_cell_feature_matrix"]
 
+# Version of the Atera cell feature matrix manifest (the root `.zattrs`) that this writer produces.
 _SCHEMA_VERSION = {"major": 0, "minor": 1}
+# AnnData on-disk spec, pinned to what the public Atera bundle uses. Versions are per element type, which is why
+# `0.1.0` and `0.2.0` are mixed. We keep our own pinned values rather than reading anndata's registry
+# (`anndata._io.specs`, private): we need to match the bundle's format, not whatever the installed anndata writes.
 _ANNDATA_ARRAY = {"encoding-type": "array", "encoding-version": "0.2.0"}
 _ANNDATA_STRING = {"encoding-type": "string-array", "encoding-version": "0.2.0"}
+_ANNDATA_DATAFRAME = {"encoding-type": "dataframe", "encoding-version": "0.2.0"}
+_ANNDATA_CATEGORICAL = {"encoding-type": "categorical", "encoding-version": "0.2.0"}
+_ANNDATA_DICT = {"encoding-type": "dict", "encoding-version": "0.1.0"}
+_ANNDATA_CSR = {"encoding-type": "csr_matrix", "encoding-version": "0.1.0"}
+_ANNDATA_CSC = {"encoding-type": "csc_matrix", "encoding-version": "0.1.0"}
+_ANNDATA_ROOT = {"encoding-type": "anndata", "encoding-version": "0.1.0"}
 _CHUNKS_PER_FLUSH = 4
 _DEFAULT_MAX_WORKERS = 4
 _INT32_MAX = np.iinfo(np.int32).max
 _INT64_MAX = np.iinfo(np.int64).max
+
+_HEX_COLOR = re.compile(r"#?(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
 
 # Table columns that only exist on the in-memory `SpatialData` table (added by the reader), not in the bundle.
 _TABLE_ONLY_OBS = {"region", "n_genes", str(AteraKeys.LABEL_ID)}
@@ -57,6 +78,7 @@ def write_atera_cell_feature_matrix(
     chunk_size: int = 1_000_000,
     row_chunk_size: int = 50_000,
     n_threads: int | None = None,
+    overwrite: bool = False,
 ) -> Path:
     """Write a table out as ``cell_feature_matrix.zarr.zip``, in the layout of the public Atera bundle.
 
@@ -75,19 +97,36 @@ def write_atera_cell_feature_matrix(
     table_name
         Which table of `sdata` to write.
     x_layer
-        Write ``table.layers[x_layer]`` as ``X`` instead of ``table.X``. The bundle's ``X`` is raw integer
-        counts, so use this (e.g. ``x_layer="counts"``) when ``table.X`` has been normalised in place.
+        Name of the layer in ``table.layers`` to write as ``X``. If `None` (the default), ``table.X`` is
+        written as is. The bundle's ``X`` is raw integer counts, so pass a layer (e.g. ``x_layer="counts"``)
+        when ``table.X`` has been normalised in place. A name that is not in ``table.layers`` raises a `KeyError`.
     major_axis
-        ``"cell"`` writes ``X`` as CSR (chunked by cell); ``"feature"`` writes the transposed layout (CSC),
-        which needs the whole matrix in memory.
+        ``"cell"`` writes ``X`` as CSR (chunked by cell), which can be streamed in row blocks. ``"feature"``
+        writes the transposed layout (CSC): a column can only be written once every row has been seen, so a
+        lazy or blockwise ``X`` is fully loaded into memory first. A scipy sparse ``X`` is already in memory,
+        so it costs nothing extra beyond the conversion to CSC.
     chunk_size
         Number of elements per zarr chunk of the 1-D arrays (`X` ``data``/``indices``, numeric columns).
         String arrays are always a single chunk (zarr can't decode a ragged trailing variable-length chunk).
     row_chunk_size
-        Rows per block when streaming a non-dask ``X``.
+        Rows per block when streaming a non-dask ``X``. For a dask ``X`` it caps the block size too: row chunks
+        larger than this are split (smaller ones are left as they are), so peak memory stays bounded however
+        the caller chunked ``X``.
     n_threads
         How many row blocks of a lazy ``X`` to compute concurrently, and how many threads compress chunks.
         Defaults to ``min(cpu_count, 4)``: lazy blocks can be large, so more threads mostly adds memory pressure.
+    overwrite
+        Whether to replace ``path`` if it already exists. By default (`False`) an existing file raises a
+        `FileExistsError`; an existing directory at the final path always raises an `IsADirectoryError`.
+        Both checks run before any data is written.
+
+    Notes
+    -----
+    The ``barcode`` column of ``table.obs`` (and ``feature_id`` of ``table.var``) is written as the index of the
+    bundle's ``obs`` (``var``). If it is missing it is created from ``table.obs_names`` (``table.var_names``);
+    if it is present it takes precedence over the names, and a `UserWarning` is raised when the two disagree
+    (e.g. after ``obs_names_make_unique()``), because the edited names are then not what gets written. The
+    index column must be unique.
 
     Returns
     -------
@@ -99,6 +138,11 @@ def write_atera_cell_feature_matrix(
     path = Path(path)
     if path.suffix != ".zip":
         path = path / str(AteraKeys.CELL_FEATURE_MATRIX_FILE)
+    # Fail before any data is written, so nobody waits through a long write only to see it fail.
+    if path.is_dir():
+        raise IsADirectoryError(f"{path} is a directory; expected a path to a `.zarr.zip` file.")
+    if path.exists() and not overwrite:
+        raise FileExistsError(f"{path} already exists; pass `overwrite=True` to replace it.")
     path.parent.mkdir(parents=True, exist_ok=True)
 
     if x_layer is not None and x_layer not in table.layers:
@@ -119,21 +163,51 @@ def write_atera_cell_feature_matrix(
     # can't be replaced, so this avoids resizing arrays as the row blocks arrive.
     entries: dict[str, Any] = {}
     root = zarr.open_group(zarr.storage.MemoryStore(entries), mode="w", zarr_format=2)
+    # Write to a temporary file and `os.replace` it into place at the end: the swap is atomic, so a crash
+    # never leaves a truncated zip behind and an existing file is replaced in a single step. This only holds
+    # because the temporary file is in the same directory as `path`: across filesystems (e.g. from an internal
+    # drive to a USB stick) `os.replace` fails with `EXDEV` instead of moving the file.
     tmp_zip = path.with_name(f".{path.name}.tmp")
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
             obs_manifest = _write_dataframe(
-                root, str(AteraKeys.OBS_GROUP), obs, str(AteraKeys.BARCODE), obs_colors, chunk_size, compressor
+                root,
+                name=str(AteraKeys.OBS_GROUP),
+                df=obs,
+                index_name=str(AteraKeys.BARCODE),
+                colors=obs_colors,
+                chunk_size=chunk_size,
+                compressor=compressor,
             )
             var_manifest = _write_dataframe(
-                root, str(AteraKeys.VAR_GROUP), var, str(AteraKeys.FEATURE_ID), var_colors, chunk_size, compressor
+                root,
+                name=str(AteraKeys.VAR_GROUP),
+                df=var,
+                index_name=str(AteraKeys.FEATURE_ID),
+                colors=var_colors,
+                chunk_size=chunk_size,
+                compressor=compressor,
             )
-            obsm = _embeddings(table.obsm, n_obs, "obsm")
-            obsm_manifest = _write_embeddings(root, str(AteraKeys.OBSM_GROUP), obsm, chunk_size, compressor)
-            varm = _embeddings(table.varm, n_var, "varm")
-            varm_manifest = _write_embeddings(root, str(AteraKeys.VARM_GROUP), varm, chunk_size, compressor)
+            obsm = _embeddings(table.obsm, length=n_obs, kind="obsm")
+            obsm_manifest = _write_embeddings(
+                root, name=str(AteraKeys.OBSM_GROUP), arrays=obsm, chunk_size=chunk_size, compressor=compressor
+            )
+            varm = _embeddings(table.varm, length=n_var, kind="varm")
+            varm_manifest = _write_embeddings(
+                root, name=str(AteraKeys.VARM_GROUP), arrays=varm, chunk_size=chunk_size, compressor=compressor
+            )
 
-            _write_x(root, zf, x, (n_obs, n_var), major_axis, chunk_size, row_chunk_size, n_threads, compressor)
+            _write_x(
+                root,
+                zf,
+                x,
+                shape=(n_obs, n_var),
+                major_axis=major_axis,
+                chunk_size=chunk_size,
+                row_chunk_size=row_chunk_size,
+                n_threads=n_threads,
+                compressor=compressor,
+            )
 
             manifest = _build_manifest(table, obs_manifest, var_manifest, obsm_manifest, varm_manifest, var, major_axis)
             root.attrs.update(manifest)
@@ -162,11 +236,11 @@ def _as_int(values: pd.Series, dtype: type[np.integer], limit: int, name: str) -
 
 def _hex_to_int32(color: str) -> int:
     """Pack ``#rrggbb[aa]`` as the RFC's ``0xRRGGBBAA`` int32 (alpha defaults to opaque)."""
-    h = color.lstrip("#")
+    if not _HEX_COLOR.fullmatch(color):
+        raise ValueError(f"Invalid color {color!r}; expected '#rrggbb' or '#rrggbbaa'.")
+    h = color[1:] if color.startswith("#") else color
     if len(h) == 6:
         h += "ff"
-    if len(h) != 8:
-        raise ValueError(f"Invalid color {color!r}; expected '#rrggbb' or '#rrggbbaa'.")
     return int(np.uint32(int(h, 16)).view(np.int32))
 
 
@@ -206,10 +280,30 @@ def _colors(table: AnnData, df: pd.DataFrame) -> dict[str, np.ndarray]:
     return colors
 
 
+def _with_index_column(frame: pd.DataFrame, column: str, kind: str) -> pd.DataFrame:
+    """Return `frame` with a default index and `column` holding the IDs the bundle declares as its `_index`.
+
+    A missing `column` is created from the index. An existing one takes precedence over the index, with a
+    warning if the two disagree (the index is then not what gets written). The IDs must be unique.
+    """
+    index = frame.index.astype(str).to_numpy()
+    out = frame.reset_index(drop=True)
+    if column not in out.columns:
+        out.insert(0, column, index)
+    elif not np.array_equal(out[column].astype(str).to_numpy(), index):
+        warnings.warn(
+            f"The table's {kind} column {column!r} differs from its {kind}_names; the column is written and the "
+            f"{kind}_names are ignored. Update the column if the {kind}_names were changed on purpose.",
+            UserWarning,
+            stacklevel=4,
+        )
+    if not out[column].is_unique:
+        raise ValueError(f"The table's {kind} column {column!r} is the bundle's index, so it must be unique.")
+    return out
+
+
 def _prepare_obs(table: AnnData) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
-    obs = cast(pd.DataFrame, table.obs).reset_index(drop=True)
-    if str(AteraKeys.BARCODE) not in obs.columns:
-        obs.insert(0, str(AteraKeys.BARCODE), table.obs.index.astype(str))
+    obs = _with_index_column(cast(pd.DataFrame, table.obs), str(AteraKeys.BARCODE), "obs")
     obs = obs.drop(columns=[c for c in obs.columns if c in _TABLE_ONLY_OBS])
     if str(AteraKeys.CELL_ID) not in obs.columns:
         raise ValueError(f"The table's obs must have a {AteraKeys.CELL_ID!r} column.")
@@ -219,9 +313,7 @@ def _prepare_obs(table: AnnData) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
 
 
 def _prepare_var(table: AnnData) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
-    var = cast(pd.DataFrame, table.var).reset_index(drop=True)
-    if str(AteraKeys.FEATURE_ID) not in var.columns:
-        var.insert(0, str(AteraKeys.FEATURE_ID), table.var.index.astype(str))
+    var = _with_index_column(cast(pd.DataFrame, table.var), str(AteraKeys.FEATURE_ID), "var")
     for required in (str(AteraKeys.FEATURE_NAME), str(AteraKeys.VAR_FEATURE_TYPE)):
         if required not in var.columns:
             raise ValueError(f"The table's var must have a {required!r} column.")
@@ -302,9 +394,7 @@ def _write_dataframe(
         if isinstance(col.dtype, pd.CategoricalDtype):
             k = len(col.cat.categories)
             cat_group = group.create_group(column, overwrite=True)
-            cat_group.attrs.update(
-                {"encoding-type": "categorical", "encoding-version": "0.2.0", "ordered": bool(col.cat.ordered)}
-            )
+            cat_group.attrs.update({**_ANNDATA_CATEGORICAL, "ordered": bool(col.cat.ordered)})
             codes_dtype = _codes_dtype(k)
             _write_1d(
                 cat_group, str(AteraKeys.CODES), col.cat.codes.to_numpy().astype(codes_dtype), chunk_size, compressor
@@ -316,14 +406,7 @@ def _write_dataframe(
         else:
             _write_1d(group, column, col.to_numpy(), chunk_size, compressor)
         manifest.append(_descriptor(column, col))
-    group.attrs.update(
-        {
-            "_index": index_name,
-            "column-order": list(df.columns),
-            "encoding-type": "dataframe",
-            "encoding-version": "0.2.0",
-        }
-    )
+    group.attrs.update({"_index": index_name, "column-order": list(df.columns), **_ANNDATA_DATAFRAME})
     return manifest
 
 
@@ -348,7 +431,7 @@ def _write_embeddings(
     if not arrays:
         return []
     group = parent.create_group(name, overwrite=True)
-    group.attrs.update({"encoding-type": "dict", "encoding-version": "0.1.0"})
+    group.attrs.update(_ANNDATA_DICT)
     manifest = []
     for key, arr in arrays.items():
         rows = max(min(arr.shape[0], chunk_size // max(arr.shape[1], 1)), 1)
@@ -380,7 +463,11 @@ def _n_workers(n_threads: int | None) -> int:
 def _csr_blocks(x: Any, n_obs: int, row_chunk_size: int, n_threads: int | None) -> Iterator[sparse.csr_matrix]:
     """Yield `x` as consecutive CSR row blocks, computing lazy blocks `n_threads` at a time."""
     if isinstance(x, da.Array):
-        blocks = x.rechunk({1: -1}).to_delayed().ravel().tolist()
+        # One block per row chunk, all columns. Only split row chunks that are larger than `row_chunk_size`, so
+        # peak memory stays bounded however the caller chunked `x` (e.g. a single block if it is chunked by
+        # columns only), without re-splitting or merging chunks that are already small enough.
+        rows = {0: row_chunk_size} if max(x.chunks[0], default=0) > row_chunk_size else {}
+        blocks = x.rechunk({**rows, 1: -1}).to_delayed().ravel().tolist()
         batch = _n_workers(n_threads)
         batches = [blocks[i : i + batch] for i in range(0, len(blocks), batch)]
 
@@ -418,11 +505,16 @@ def _write_x(
     group = root.create_group(str(AteraKeys.X_GROUP))
 
     if major_axis == "feature":
-        blocks = list(_csr_blocks(x, n_obs, row_chunk_size, n_threads))
-        full = sparse.vstack(blocks, format="csr") if blocks else sparse.csr_matrix(shape)
-        csc = full.tocsc()
+        if sparse.issparse(x):
+            # Already in memory: no block round-trip. Copy, since `sort_indices` below works in place and must
+            # not modify the caller's matrix.
+            csc = cast(Any, x).tocsc(copy=True)
+        else:
+            # A column is complete only after the last row: lazy / dense `x` is gathered fully in memory.
+            blocks = list(_csr_blocks(x, n_obs, row_chunk_size, n_threads))
+            csc = (sparse.vstack(blocks, format="csr") if blocks else sparse.csr_matrix(shape)).tocsc()
         csc.sort_indices()
-        group.attrs.update({"encoding-type": "csc_matrix", "encoding-version": "0.1.0", "shape": [n_obs, n_var]})
+        group.attrs.update({**_ANNDATA_CSC, "shape": [n_obs, n_var]})
         nnz_chunks = (max(min(csc.nnz, chunk_size), 1),)
         _create(group, str(AteraKeys.X_DATA), _to_int32_counts(csc.data), nnz_chunks, compressor, _ANNDATA_ARRAY)
         _create(group, str(AteraKeys.X_INDICES), csc.indices.astype(np.int64), nnz_chunks, compressor, _ANNDATA_ARRAY)
@@ -430,7 +522,7 @@ def _write_x(
         _create(group, str(AteraKeys.X_INDPTR), csc.indptr.astype(np.int64), indptr_chunks, compressor, _ANNDATA_ARRAY)
         return
 
-    group.attrs.update({"encoding-type": "csr_matrix", "encoding-version": "0.1.0", "shape": [n_obs, n_var]})
+    group.attrs.update({**_ANNDATA_CSR, "shape": [n_obs, n_var]})
     workers = _n_workers(n_threads)
     streams = {
         str(AteraKeys.X_DATA): _ChunkStream(zf, str(AteraKeys.X_DATA), np.int32, chunk_size, compressor),
@@ -475,6 +567,11 @@ def _write_x(
 
 class _ChunkStream:
     """Compress a 1-D array that arrives in pieces into zarr v2 chunk entries (`X/<name>/<i>`) of a zip.
+
+    Why this exists: `X` is streamed in row blocks so a lazy matrix is never held in memory, but zip entries
+    cannot be overwritten. Appending to a zarr array in a `ZipStore` rewrites `.zarray` and the partial last
+    chunk, leaving duplicate entries in the archive. Instead the (final-shape) metadata is written once at the
+    end, and each chunk is compressed and written exactly once, in order, as the blocks arrive.
 
     Like zarr, the trailing partial chunk is padded with the fill value up to the full chunk size, unless
     the whole array fits in a single chunk (in which case the array's chunk shape is its length).
@@ -548,8 +645,7 @@ def _build_manifest(
 ) -> dict[str, Any]:
     feature_types = list(dict.fromkeys(var_df[str(AteraKeys.VAR_FEATURE_TYPE)].astype(str)))
     manifest: dict[str, Any] = {
-        "encoding-type": "anndata",
-        "encoding-version": "0.1.0",
+        **_ANNDATA_ROOT,
         str(AteraKeys.MANIFEST_VERSION): dict(_SCHEMA_VERSION),
         str(AteraKeys.MANIFEST_MATRIX_PROPERTIES): {
             "num_cells": int(table.n_obs),
