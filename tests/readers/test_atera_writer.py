@@ -76,7 +76,7 @@ def _open(path: Path) -> zarr.Group:
 
 
 def _validate_manifest(attrs: dict[str, Any]) -> None:
-    """Hand-rolled check of the RFC's `anndata_zattrs/v0.1.0` JSON schema (no `jsonschema` dependency)."""
+    """Hand-rolled check of the manifest's (schema 0.1) JSON structure (no `jsonschema` dependency)."""
     assert set(attrs["version"]) == {"major", "minor"}
     props = attrs["matrix_properties"]
     assert set(props) == {"num_cells", "num_features", "major_axis", "feature_types"}

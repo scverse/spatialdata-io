@@ -235,7 +235,7 @@ def _as_int(values: pd.Series, dtype: type[np.integer], limit: int, name: str) -
 
 
 def _hex_to_int32(color: str) -> int:
-    """Pack ``#rrggbb[aa]`` as the RFC's ``0xRRGGBBAA`` int32 (alpha defaults to opaque)."""
+    """Pack ``#rrggbb[aa]`` as the bundle's ``0xRRGGBBAA`` int32 (alpha defaults to opaque)."""
     if not _HEX_COLOR.fullmatch(color):
         raise ValueError(f"Invalid color {color!r}; expected '#rrggbb' or '#rrggbbaa'.")
     h = color[1:] if color.startswith("#") else color
@@ -354,14 +354,14 @@ def _write_1d(group: zarr.Group, name: str, values: np.ndarray, chunk_size: int,
 
 
 def _codes_dtype(k: int) -> type[np.integer]:
-    """Smallest signed integer type that holds the codes of `k` categories (the RFC's is int8)."""
+    """Smallest signed integer type that holds the codes of `k` categories (the bundle's default is int8)."""
     return np.int8 if k <= 127 else np.int16 if k <= 32767 else np.int32
 
 
 def _descriptor(name: str, col: pd.Series) -> dict[str, Any]:
     if isinstance(col.dtype, pd.CategoricalDtype):
         # Like the public bundle, wider codes are flagged in the dtype (`categorical_i16`, ...): the
-        # plain `categorical` of the RFC means int8 codes.
+        # plain `categorical` in the bundle means int8 codes.
         bits = np.dtype(_codes_dtype(len(col.cat.categories))).itemsize * 8
         return {
             "name": name,
