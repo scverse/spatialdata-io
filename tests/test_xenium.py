@@ -1,4 +1,5 @@
 import math
+import shutil
 import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,9 +8,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+import zarr
 from click.testing import CliRunner
 from pytest_mock import MockerFixture
-from spatialdata import match_table_to_element, read_zarr
+from spatialdata import SpatialData, match_table_to_element, read_zarr
 from spatialdata.models import get_table_keys
 from spatialdata.transformations import Affine, Identity, get_transformation
 
@@ -342,6 +344,73 @@ def test_xenium_csv_only_hex_labels() -> None:
     assert cell_label_ids == set(sdata["table"].obs["cell_labels"])
     assert max(cell_label_ids) > 12  # genuine label_ids have gaps; a 1..12 rank would fail this
     assert len(_label_ids(sdata["nucleus_labels"])) >= 12  # >= cells (multinucleate)
+
+
+def _write_zarr_bundle(path: Path, n_polygon_sets: int) -> pd.DataFrame:
+    """Write a zarr-backed bundle from the hex fixture and return its cell metadata.
+
+    With ``n_polygon_sets=1``, index 0 holds the cells, as in imported segmentations. With
+    ``n_polygon_sets=2``, index 0 holds the nuclei and index 1 the cells, as in standard bundles.
+    """
+    for name in ("experiment.xenium", "cell_feature_matrix.h5"):
+        shutil.copy(XENIUM_CSV_HEX / name, path / name)
+    cells = pd.read_csv(XENIUM_CSV_HEX / "cells.csv.gz")
+    cells.to_parquet(path / "cells.parquet")
+
+    names = ["cell"] if n_polygon_sets == 1 else ["nucleus", "cell"]
+    with zarr.storage.ZipStore(path / "cells.zarr.zip", mode="w") as store:
+        root = zarr.open_group(store, mode="w", zarr_format=2)
+        prefix, suffix = prefix_suffix_uint32_from_cell_id_str(cells["cell_id"].to_numpy(dtype=str))
+        root.create_array("cell_id", data=np.column_stack([prefix, suffix]).astype(np.uint32))
+        root.create_array("cell_summary", data=np.ones((len(cells), 1)), attributes={"column_names": ["z_level"]})
+        for i, name in enumerate(names):
+            boundaries = pd.read_csv(XENIUM_CSV_HEX / f"{name}_boundaries.csv.gz")
+            # the zarr numbers the polygons 1..N, so renumber the label_id of this subset of cells
+            boundaries["label_id"] = pd.factorize(boundaries["label_id"])[0] + 1
+            boundaries.to_parquet(path / f"{name}_boundaries.parquet")
+            owners = boundaries.drop_duplicates("label_id")["cell_id"]
+            cell_index = pd.Index(cells["cell_id"]).get_indexer(owners).astype(np.uint32)
+            root.create_array(f"polygon_sets/{i}/cell_index", data=cell_index)
+            # one pixel per label is enough to tell the masks apart
+            root.create_array(f"masks/{i}", data=np.arange(len(owners) + 1, dtype=np.uint32)[None])
+    return cells
+
+
+def _read_zarr_bundle(path: Path, **kwargs: bool) -> SpatialData:
+    return xenium(path, transcripts=False, morphology_focus=False, aligned_images=False, **kwargs)
+
+
+def test_xenium_single_mask_is_read_as_cells(tmp_path: Path) -> None:
+    # https://github.com/scverse/spatialdata-io/issues/402
+    cells = _write_zarr_bundle(tmp_path, n_polygon_sets=1)
+    with pytest.warns(UserWarning, match="no nucleus segmentation"):
+        sdata = _read_zarr_bundle(tmp_path)
+
+    assert set(sdata.labels) == {"cell_labels"}
+    assert set(sdata.shapes) == {"cell_boundaries"}
+    assert set(sdata.shapes["cell_boundaries"].index) == set(cells["cell_id"])
+    table = sdata.tables["table"]
+    assert _label_ids(sdata["cell_labels"]) == set(table.obs["cell_labels"])
+    region, _, instance_key = get_table_keys(table)
+    assert (region, instance_key) == ("cell_labels", "cell_labels")
+    assert len(match_table_to_element(sdata, element_name="cell_labels", table_name="table")) == len(cells)
+
+
+def test_xenium_single_mask_without_requesting_nuclei(tmp_path: Path) -> None:
+    _write_zarr_bundle(tmp_path, n_polygon_sets=1)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*no nucleus segmentation")
+        sdata = _read_zarr_bundle(tmp_path, nucleus_labels=False, nucleus_boundaries=False)
+    assert set(sdata.labels) == {"cell_labels"}
+
+
+def test_xenium_two_masks_keep_nuclei_and_cells_apart(tmp_path: Path) -> None:
+    cells = _write_zarr_bundle(tmp_path, n_polygon_sets=2)
+    sdata = _read_zarr_bundle(tmp_path)
+    n_nuclei = len(sdata["nucleus_boundaries"])
+    assert n_nuclei > len(cells)  # multinucleate cells, so swapped masks would be noticed
+    assert len(_label_ids(sdata["nucleus_labels"])) == n_nuclei
+    assert len(_label_ids(sdata["cell_labels"])) == len(sdata["cell_boundaries"]) == len(cells)
 
 
 @skip_if_below_python_version()

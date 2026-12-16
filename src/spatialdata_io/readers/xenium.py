@@ -118,6 +118,10 @@ class _XeniumCells:
 
     ``has_polygon_sets`` and ``has_seg_mask_value`` are mutually exclusive.
 
+    **Imported segmentations**: bundles from ``xeniumranger import-segmentation`` can hold a single
+    polygon set and mask (seen for Proseg, see issue #402). Index 0 then holds the cells, and there are
+    no nuclei. Use ``nucleus_mask_index`` and ``cell_mask_index`` rather than literal indices.
+
     See Also
     --------
     - `Xenium output file overview <https://www.10xgenomics.com/support/software/xenium-onboard-analysis/latest/analysis/xoa-output-at-a-glance>`_
@@ -129,12 +133,20 @@ class _XeniumCells:
     version: packaging.version.Version | None
     has_polygon_sets: bool
     has_seg_mask_value: bool
+    nucleus_mask_index: int | None = field(init=False)
+    cell_mask_index: int = field(init=False)
     nucleus_indices_mapping: pd.DataFrame | None = field(init=False)
     cell_indices_mapping: pd.DataFrame | None = field(init=False)
 
     def __post_init__(self) -> None:
-        self.nucleus_indices_mapping = self.get_indices_mapping(mask_index=0)
-        self.cell_indices_mapping = self.get_indices_mapping(mask_index=1)
+        if self.has_polygon_sets and "polygon_sets/1" not in self.group:
+            self.nucleus_mask_index, self.cell_mask_index = None, 0
+        else:
+            self.nucleus_mask_index, self.cell_mask_index = 0, 1
+        self.nucleus_indices_mapping = (
+            self.get_indices_mapping(self.nucleus_mask_index) if self.nucleus_mask_index is not None else None
+        )
+        self.cell_indices_mapping = self.get_indices_mapping(self.cell_mask_index)
 
     @classmethod
     def open(cls, path: Path, version: packaging.version.Version | None) -> _XeniumCells:
@@ -190,8 +202,8 @@ class _XeniumCells:
         Parameters
         ----------
         mask_index
-            0 for nuclei, 1 for cells. Corresponds to the mask/polygon_sets index
-            in the cells.zarr.zip structure.
+            ``nucleus_mask_index`` or ``cell_mask_index``. Corresponds to the mask/polygon_sets
+            index in the cells.zarr.zip structure.
 
         Notes
         -----
@@ -414,6 +426,19 @@ def xenium(
     else:
         cells_zarr_ctx = None
 
+    if (
+        cells_zarr_ctx is not None
+        and cells_zarr_ctx.nucleus_mask_index is None
+        and (nucleus_labels or nucleus_boundaries)
+    ):
+        warnings.warn(
+            "This dataset has no nucleus segmentation (the segmentation was likely imported with "
+            "`xeniumranger import-segmentation`). Skipping nucleus labels and boundaries.",
+            UserWarning,
+            stacklevel=2,
+        )
+        nucleus_labels = nucleus_boundaries = False
+
     # cell_id <-> label_index mappings. The zarr provides them; for CSV bundles the same information
     # lives in the boundary CSVs' ``label_id`` column (v2/v3). Pre-1.3.0 CSVs have no ``label_id``,
     # so the mappings stay None and labels are keyed directly by the integer cell_id.
@@ -494,9 +519,9 @@ def xenium(
             )
         if want_labels:
             if cells_zarr_ctx is not None:
-                labels[f"{name}_labels"] = _get_labels(
-                    cells_zarr_ctx.group, 0 if is_nucleus else 1, labels_models_kwargs
-                )
+                mask_index = cells_zarr_ctx.nucleus_mask_index if is_nucleus else cells_zarr_ctx.cell_mask_index
+                assert mask_index is not None  # nucleus_labels is False when there are no nuclei
+                labels[f"{name}_labels"] = _get_labels(cells_zarr_ctx.group, mask_index, labels_models_kwargs)
             elif polys is not None:
                 labels[f"{name}_labels"] = _get_labels_from_boundaries(
                     polys, specs, indices_mapping, labels_models_kwargs

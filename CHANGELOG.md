@@ -32,3 +32,8 @@ Release notes for `v0.7.1` and earlier are available on the [Releases][] page.
 ### Removed
 
 - Support for Python 3.11.
+
+### Fixed
+
+- `xenium` reads bundles with a single segmentation mask, such as Proseg results imported with
+  `xeniumranger import-segmentation`. The mask is read as cells, and nuclei are skipped (#402).
