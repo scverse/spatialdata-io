@@ -16,6 +16,7 @@ this one version of the Atera cell feature matrix is supported. The manifest its
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -110,8 +111,8 @@ def write_atera_cell_feature_matrix(
         String arrays are always a single chunk (zarr can't decode a ragged trailing variable-length chunk).
     row_chunk_size
         Rows per block when streaming a non-dask ``X``. For a dask ``X`` it caps the block size too: row chunks
-        larger than this are split (smaller ones are left as they are), so peak memory stays bounded however
-        the caller chunked ``X``.
+        larger than this are split (smaller ones are left as they are). Each row chunk is still computed whole, so
+        peak memory depends on how ``X`` is chunked: prefer row chunks of at most this size.
     n_threads
         How many row blocks of a lazy ``X`` to compute concurrently, and how many threads compress chunks.
         Defaults to ``min(cpu_count, 4)``: lazy blocks can be large, so more threads mostly adds memory pressure.
@@ -463,13 +464,27 @@ def _n_workers(n_threads: int | None) -> int:
 def _csr_blocks(x: Any, n_obs: int, row_chunk_size: int, n_threads: int | None) -> Iterator[sparse.csr_matrix]:
     """Yield `x` as consecutive CSR row blocks, computing lazy blocks `n_threads` at a time."""
     if isinstance(x, da.Array):
-        # One block per row chunk, all columns. Only split row chunks that are larger than `row_chunk_size`, so
-        # peak memory stays bounded however the caller chunked `x` (e.g. a single block if it is chunked by
-        # columns only), without re-splitting or merging chunks that are already small enough.
-        rows = {0: row_chunk_size} if max(x.chunks[0], default=0) > row_chunk_size else {}
-        blocks = x.rechunk({**rows, 1: -1}).to_delayed().ravel().tolist()
+        # Blocks have all the columns and at most `row_chunk_size` rows. Row chunks are split one by one, so the
+        # small ones are neither split nor merged. The conversion to CSR is part of the graph to run in parallel.
+        # Example with `row_chunk_size=100`:
+        #   `x.chunks[0]` before the rechunk: (20, 150, 150)
+        #   `pieces`, one tuple per source row chunk: [(20,), (100, 50), (100, 50)]
+        #   `x.chunks[0]` after the rechunk, i.e. `pieces` flattened: (20, 100, 50, 100, 50)
+        pieces = [da.core.normalize_chunks((row_chunk_size,), (rows,))[0] for rows in x.chunks[0]]
+        x = x.rechunk({0: tuple(itertools.chain.from_iterable(pieces)), 1: -1})
+        x = x.map_blocks(sparse.csr_matrix, dtype=x.dtype, meta=sparse.csr_matrix((0, 0), dtype=x.dtype))
+        blocks = iter(x.to_delayed().ravel().tolist())
+
+        # Load each source chunk only once. Each batch is one `dask.compute` call, and nothing is shared between calls:
+        # if the pieces of a row chunk were in two batches, the whole chunk would be loaded twice. So all the pieces
+        # of a row chunk go in the same batch, even if this makes the batch larger than `n_threads` blocks.
+        # In the example above, with `n_threads=4`, the batches have blocks of (20, 100, 50) and (100, 50) rows.
         batch = _n_workers(n_threads)
-        batches = [blocks[i : i + batch] for i in range(0, len(blocks), batch)]
+        batches: list[list[Any]] = []
+        for chunk_pieces in pieces:
+            if not batches or len(batches[-1]) + len(chunk_pieces) > batch:
+                batches.append([])
+            batches[-1].extend(itertools.islice(blocks, len(chunk_pieces)))
 
         def compute(delayed_blocks: list[Any]) -> tuple[Any, ...]:
             return dask.compute(*delayed_blocks, scheduler="threads", num_workers=batch)
@@ -481,8 +496,7 @@ def _csr_blocks(x: Any, n_obs: int, row_chunk_size: int, n_threads: int | None) 
                 assert future is not None
                 computed = future.result()
                 future = pool.submit(compute, batches[i + 1]) if i + 1 < len(batches) else None
-                for block in computed:
-                    yield sparse.csr_matrix(block)
+                yield from computed
         return
     if sparse.issparse(x):
         x = cast(Any, x).tocsr()

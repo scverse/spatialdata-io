@@ -12,11 +12,11 @@ import pandas as pd
 import pytest
 import zarr
 from anndata.io import sparse_dataset
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, isspmatrix_csr, vstack
 from spatialdata import SpatialData
 
 from spatialdata_io.readers.atera import _get_table, read_table_for_cells, read_var
-from spatialdata_io.writers.atera import write_atera_cell_feature_matrix
+from spatialdata_io.writers.atera import _csr_blocks, write_atera_cell_feature_matrix
 
 N_OBS, N_VAR = 25, 6
 CELL_IDS = (np.arange(N_OBS, dtype=np.uint64) + 4_000_000_000) * 3
@@ -321,8 +321,6 @@ def test_scipy_csc_input_is_not_modified(tmp_path: Path, major_axis: str) -> Non
 
 
 def test_dask_blocks_are_capped_at_row_chunk_size() -> None:
-    from spatialdata_io.writers.atera import _csr_blocks
-
     counts = np.ones((N_OBS, N_VAR), dtype=np.float32)
     # chunked by columns only: one block holding everything, unless the rows are rechunked too
     by_columns = da.from_array(csr_matrix(counts), chunks=(N_OBS, 2), asarray=False)
@@ -330,3 +328,20 @@ def test_dask_blocks_are_capped_at_row_chunk_size() -> None:
     # chunks already small enough are left alone (not merged up to `row_chunk_size`)
     small = da.from_array(csr_matrix(counts), chunks=(4, N_VAR), asarray=False)
     assert [b.shape[0] for b in _csr_blocks(small, N_OBS, 10, None)] == [4, 4, 4, 4, 4, 4, 1]
+
+
+@pytest.mark.parametrize("chunks", [((26,), (2, 3)), ((2, 2, 7, 15), (5,)), ((3,) * 8 + (2,), (5,))])
+def test_csr_blocks_compute_each_source_chunk_once(chunks: tuple[tuple[int, ...], ...]) -> None:
+    x = np.arange(26 * 5, dtype=np.float32).reshape(26, 5)
+    computed = []
+
+    def record(block: np.ndarray, block_info: dict[Any, Any]) -> np.ndarray:
+        computed.append(block_info[0]["chunk-location"])
+        return block
+
+    lazy = da.from_array(x, chunks=chunks).map_blocks(record, dtype=x.dtype, meta=np.empty((0, 0), x.dtype))
+    blocks = list(_csr_blocks(lazy, n_obs=26, row_chunk_size=3, n_threads=2))
+
+    assert sorted(computed) == sorted(np.ndindex(lazy.numblocks))
+    assert all(isspmatrix_csr(block) and block.shape[0] <= 3 for block in blocks)
+    np.testing.assert_array_equal(vstack(blocks).toarray(), x)
