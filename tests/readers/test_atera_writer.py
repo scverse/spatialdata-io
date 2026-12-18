@@ -2,6 +2,7 @@
 # mypy: disable-error-code="union-attr,index,call-overload,arg-type,operator"
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,8 @@ import pandas as pd
 import pytest
 import zarr
 from anndata.io import sparse_dataset
-from scipy.sparse import csr_matrix, isspmatrix_csr, vstack
+from anndata.tests.helpers import assert_equal
+from scipy.sparse import csc_matrix, csr_matrix, isspmatrix_csr, vstack
 from spatialdata import SpatialData
 
 from spatialdata_io.readers.atera import _get_table, read_table_for_cells, read_var
@@ -96,35 +98,47 @@ def _validate_manifest(attrs: dict[str, Any]) -> None:
         assert clustering["clustering_method"] in ("Leiden", "Louvain", "k-means", "Hierarchical", "Other")
 
 
+def _expected_after_roundtrip(table: ad.AnnData, back: ad.AnnData) -> ad.AnnData:
+    """Return `table` with the changes that writing it and reading it back makes on purpose."""
+    expected = table.copy()
+    obs = expected.obs
+    # the obs index is also stored as a column
+    obs["barcode"] = obs.index
+    # the reader adds the label of each cell, counting from 1
+    obs["label_id"] = np.arange(1, N_OBS + 1, dtype=back.obs["label_id"].dtype)
+    # floats are stored as float32
+    float32 = dict.fromkeys(["cell_area", "centroid_column", "centroid_row"], "float32")
+    # cell IDs are stored as int64; the column order changes (not compared)
+    expected.obs = obs[back.obs.columns].astype({"cell_id": "int64", **float32})
+    # the coordinates are rebuilt from the float32 centroids
+    expected.obsm["spatial"] = np.asarray(expected.obsm["spatial"], dtype=np.float32)
+    # the var index is also stored as a column
+    expected.var.insert(0, "feature_id", expected.var_names)
+    # strings are read back as object; the feature type and the genome become categorical
+    expected.var = expected.var.astype({"feature_name": object, "feature_type": "category", "genome": "category"})
+    # colors gain an alpha value and the reader adds `spatialdata_attrs` (not compared: `uns` has its own tests)
+    expected.uns = dict(back.uns)
+    return expected
+
+
 @pytest.mark.parametrize("x_kind", ["csr", "dask", "dense"])
 @pytest.mark.parametrize("chunk_size", [7, 1_000_000])
 def test_roundtrip(tmp_path: Path, x_kind: str, chunk_size: int) -> None:
     make = {"csr": None, "dask": _lazy, "dense": lambda c: c}[x_kind]
     table = _make_table(make)
-    expected_x = (
-        table.X.compute().toarray() if x_kind == "dask" else (table.X.toarray() if x_kind == "csr" else table.X)
-    )
     path = write_atera_cell_feature_matrix(table, tmp_path, chunk_size=chunk_size, row_chunk_size=4)
     assert path == tmp_path / "cell_feature_matrix.zarr.zip"
 
     back, feature_names = _get_table(tmp_path, var_columns="all")
-    assert np.array_equal(back.X.compute().toarray(), expected_x)
     assert feature_names == [f"G{i}" for i in range(N_VAR)]
-    assert back.obs["cell_id"].tolist() == CELL_IDS.tolist()
-    assert back.obs["label_id"].tolist() == list(range(1, N_OBS + 1))
-    assert back.obs.index.tolist() == table.obs.index.tolist()
-    assert back.obs["leiden_res_1.0"].astype(str).tolist() == table.obs["leiden_res_1.0"].astype(str).tolist()
-    assert back.obs["many"].astype(str).tolist() == table.obs["many"].astype(str).tolist()
-    assert np.allclose(back.obs["cell_area"], table.obs["cell_area"])
-    assert np.allclose(back.obsm["spatial"], table.obsm["spatial"])
-    assert np.allclose(back.obsm["X_umap"], table.obsm["X_umap"])
-    assert back.var["feature_type"].astype(str).tolist() == table.var["feature_type"].tolist()
+    assert_equal(back, _expected_after_roundtrip(table, back))
     assert "de_leiden_res_1.0_c0_logfc" in read_var(tmp_path).columns
     subset = read_table_for_cells(tmp_path, cell_ids=CELL_IDS[[3, 1]])
     assert subset.obs["cell_id"].tolist() == CELL_IDS[[3, 1]].tolist()
 
 
 def test_writes_from_spatialdata_and_drops_reader_only_columns(tmp_path: Path) -> None:
+    # writing drops certain information that atera() recreates on the next read; here we test what is dropped
     table = _make_table()
     sdata = SpatialData(tables={"table": table})
     table.obs["label_id"] = np.arange(1, N_OBS + 1, dtype=np.uint32)
@@ -197,14 +211,15 @@ def test_readable_with_plain_anndata(tmp_path: Path) -> None:
     assert np.array_equal(x.toarray(), table.X.toarray())
 
 
-def test_feature_major_is_csc(tmp_path: Path) -> None:
-    table = _make_table()
-    path = write_atera_cell_feature_matrix(table, tmp_path, major_axis="feature", chunk_size=7)
+@pytest.mark.parametrize("make", [None, _lazy, lambda counts: counts], ids=["csr", "dask", "dense"])
+def test_feature_major_is_csc(tmp_path: Path, make: Any) -> None:
+    table = _make_table(make)
+    path = write_atera_cell_feature_matrix(table, tmp_path, major_axis="feature", chunk_size=7, row_chunk_size=4)
     root = _open(path)
     assert dict(root.attrs)["matrix_properties"]["major_axis"] == "feature"
     assert root["X"].attrs["encoding-type"] == "csc_matrix"
     assert root["X"]["indptr"].shape == (N_VAR + 1,)
-    assert np.array_equal(sparse_dataset(root["X"])[:].toarray(), table.X.toarray())
+    assert np.array_equal(sparse_dataset(root["X"])[:].toarray(), _make_table().X.toarray())
 
 
 def test_x_overflowing_int32_is_rejected(tmp_path: Path) -> None:
@@ -313,11 +328,22 @@ def test_duplicate_index_column_is_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("major_axis", ["cell", "feature"])
 def test_scipy_csc_input_is_not_modified(tmp_path: Path, major_axis: str) -> None:
-    table = _make_table(lambda counts: csr_matrix(counts).tocsc())
+    def unsorted_csc(counts: np.ndarray) -> csc_matrix:
+        x = csr_matrix(counts).tocsc()
+        for start, stop in pairwise(x.indptr):  # reverse the row indices of each column
+            x.indices[start:stop] = x.indices[start:stop][::-1].copy()
+            x.data[start:stop] = x.data[start:stop][::-1].copy()
+        x.has_sorted_indices = False
+        return x
+
+    table = _make_table(unsorted_csc)
     expected = table.X.toarray()
+    # compare the arrays too: sorting the indices in place would not change `toarray()`
+    indices, data = table.X.indices.copy(), table.X.data.copy()
     path = write_atera_cell_feature_matrix(table, tmp_path, major_axis=major_axis, chunk_size=7)
     assert np.array_equal(sparse_dataset(_open(path)["X"])[:].toarray(), expected)
-    assert np.array_equal(table.X.toarray(), expected)
+    assert np.array_equal(table.X.indices, indices)
+    assert np.array_equal(table.X.data, data)
 
 
 def test_dask_blocks_are_capped_at_row_chunk_size() -> None:
@@ -330,10 +356,17 @@ def test_dask_blocks_are_capped_at_row_chunk_size() -> None:
     assert [b.shape[0] for b in _csr_blocks(small, N_OBS, 10, None)] == [4, 4, 4, 4, 4, 4, 1]
 
 
-@pytest.mark.parametrize("chunks", [((26,), (2, 3)), ((2, 2, 7, 15), (5,)), ((3,) * 8 + (2,), (5,))])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ((26,), (2, 3)),  # blocks: 3 x 8, 2
+        ((2, 2, 7, 15), (5,)),  # blocks: 2 | 2 | 3, 3, 1 | 3 x 5
+        ((3,) * 8 + (2,), (5,)),  # blocks: unchanged
+    ],
+)
 def test_csr_blocks_compute_each_source_chunk_once(chunks: tuple[tuple[int, ...], ...]) -> None:
     x = np.arange(26 * 5, dtype=np.float32).reshape(26, 5)
-    computed = []
+    computed = []  # source chunks, in order of computation
 
     def record(block: np.ndarray, block_info: dict[Any, Any]) -> np.ndarray:
         computed.append(block_info[0]["chunk-location"])
@@ -342,6 +375,9 @@ def test_csr_blocks_compute_each_source_chunk_once(chunks: tuple[tuple[int, ...]
     lazy = da.from_array(x, chunks=chunks).map_blocks(record, dtype=x.dtype, meta=np.empty((0, 0), x.dtype))
     blocks = list(_csr_blocks(lazy, n_obs=26, row_chunk_size=3, n_threads=2))
 
+    # no source chunk is computed twice
     assert sorted(computed) == sorted(np.ndindex(lazy.numblocks))
+    # blocks are CSR and capped at `row_chunk_size`
     assert all(isspmatrix_csr(block) and block.shape[0] <= 3 for block in blocks)
+    # values and row order are preserved
     np.testing.assert_array_equal(vstack(blocks).toarray(), x)
