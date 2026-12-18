@@ -76,7 +76,7 @@ def _open(path: Path) -> zarr.Group:
 
 
 def _validate_manifest(attrs: dict[str, Any]) -> None:
-    """Hand-rolled check of the RFC's `anndata_zattrs/v0.1.0` JSON schema (no `jsonschema` dependency)."""
+    """Hand-rolled check of the manifest's (schema 0.1) JSON structure (no `jsonschema` dependency)."""
     assert set(attrs["version"]) == {"major", "minor"}
     props = attrs["matrix_properties"]
     assert set(props) == {"num_cells", "num_features", "major_axis", "feature_types"}
@@ -250,3 +250,83 @@ def test_non_integer_x_is_rejected(tmp_path: Path) -> None:
     table.X = table.X.astype(np.float32) * 0.5
     with pytest.raises(ValueError, match="integer counts"):
         write_atera_cell_feature_matrix(table, tmp_path)
+
+
+def test_existing_file_requires_overwrite(tmp_path: Path) -> None:
+    table = _make_table()
+    path = write_atera_cell_feature_matrix(table, tmp_path)
+    before = path.read_bytes()
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        write_atera_cell_feature_matrix(table, tmp_path)
+    assert path.read_bytes() == before  # untouched, and no scratch file left behind
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+    assert write_atera_cell_feature_matrix(table, tmp_path, overwrite=True) == path
+
+
+def test_existing_directory_is_rejected_even_with_overwrite(tmp_path: Path) -> None:
+    target = tmp_path / "matrix.zarr.zip"
+    target.mkdir()
+    with pytest.raises(IsADirectoryError, match="is a directory"):
+        write_atera_cell_feature_matrix(_make_table(), target, overwrite=True)
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize("color", ["red", "#ff00", "#gg0000", "#ff0000ff00", ""])
+def test_invalid_color_is_rejected(tmp_path: Path, color: str) -> None:
+    table = _make_table()
+    table.uns["leiden_res_1.0_colors"] = [color, "#00ff00", "#0000ff"]
+    with pytest.raises(ValueError, match="Invalid color"):
+        write_atera_cell_feature_matrix(table, tmp_path)
+
+
+def test_obs_index_edited_after_the_barcode_column_warns(tmp_path: Path) -> None:
+    table = _make_table()
+    table.obs.insert(0, "barcode", table.obs.index.astype(str))
+    table.obs_names = [f"renamed-{i}" for i in range(N_OBS)]
+    with pytest.warns(UserWarning, match="barcode.*differs from its obs_names"):
+        path = write_atera_cell_feature_matrix(table, tmp_path)
+    back, _ = _get_table(path.parent, var_columns="all")
+    assert list(back.obs["barcode"].astype(str))[:2] == ["cell-0", "cell-1"]  # the column wins, as documented
+
+
+def test_var_index_edited_after_the_feature_id_column_warns(tmp_path: Path) -> None:
+    table = _make_table()
+    table.var.insert(0, "feature_id", table.var.index.astype(str))
+    table.var_names = [f"renamed-{i}" for i in range(N_VAR)]
+    with pytest.warns(UserWarning, match="feature_id.*differs from its var_names"):
+        write_atera_cell_feature_matrix(table, tmp_path)
+
+
+def test_matching_index_column_does_not_warn(tmp_path: Path, recwarn: pytest.WarningsRecorder) -> None:
+    table = _make_table()
+    table.obs.insert(0, "barcode", table.obs.index.astype(str))
+    write_atera_cell_feature_matrix(table, tmp_path)
+    assert not [w for w in recwarn if "differs from its" in str(w.message)]
+
+
+def test_duplicate_index_column_is_rejected(tmp_path: Path) -> None:
+    table = _make_table()
+    table.obs.insert(0, "barcode", ["same"] * N_OBS)
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match="must be unique"):
+        write_atera_cell_feature_matrix(table, tmp_path)
+
+
+@pytest.mark.parametrize("major_axis", ["cell", "feature"])
+def test_scipy_csc_input_is_not_modified(tmp_path: Path, major_axis: str) -> None:
+    table = _make_table(lambda counts: csr_matrix(counts).tocsc())
+    expected = table.X.toarray()
+    path = write_atera_cell_feature_matrix(table, tmp_path, major_axis=major_axis, chunk_size=7)
+    assert np.array_equal(sparse_dataset(_open(path)["X"])[:].toarray(), expected)
+    assert np.array_equal(table.X.toarray(), expected)
+
+
+def test_dask_blocks_are_capped_at_row_chunk_size() -> None:
+    from spatialdata_io.writers.atera import _csr_blocks
+
+    counts = np.ones((N_OBS, N_VAR), dtype=np.float32)
+    # chunked by columns only: one block holding everything, unless the rows are rechunked too
+    by_columns = da.from_array(csr_matrix(counts), chunks=(N_OBS, 2), asarray=False)
+    assert [b.shape[0] for b in _csr_blocks(by_columns, N_OBS, 10, None)] == [10, 10, 5]
+    # chunks already small enough are left alone (not merged up to `row_chunk_size`)
+    small = da.from_array(csr_matrix(counts), chunks=(4, N_VAR), asarray=False)
+    assert [b.shape[0] for b in _csr_blocks(small, N_OBS, 10, None)] == [4, 4, 4, 4, 4, 4, 1]

@@ -201,7 +201,7 @@ class AteraKeys(ModeEnum):
     CODES = "codes"
     COLOR = "color"
 
-    # root `.zattrs` manifest (RFC "cell feature anndata", schema anndata_zattrs/v0.1.0)
+    # root `.zattrs` manifest (manifest schema 0.1, see the public Atera output docs)
     MANIFEST_VERSION = "version"
     MANIFEST_MATRIX_PROPERTIES = "matrix_properties"
     MANIFEST_CLUSTERINGS = "clusterings"
