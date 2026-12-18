@@ -31,7 +31,7 @@ from xarray import DataTree
 from spatialdata_io._constants._constants import AteraKeys
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Generator, Mapping
 
     from xarray import DataArray
 
@@ -79,7 +79,7 @@ _UINT32_SENTINEL = np.iinfo(np.uint32).max
 
 
 @contextlib.contextmanager
-def _patched_ragged_vlen_chunk_decode() -> Iterator[None]:
+def _patched_ragged_vlen_chunk_decode() -> Generator[None]:
     """Work around ``zarr``'s `V2Codec` failing to decode a vlen (string) array's ragged trailing chunk.
 
     `obs`/`var`'s string columns (e.g. `barcode`) are stored as 1-D zarr v2 arrays with a fixed
