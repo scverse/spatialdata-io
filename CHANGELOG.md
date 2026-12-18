@@ -25,8 +25,6 @@ Release notes for `v0.7.1` and earlier are available on the [Releases][] page.
   An existing output file is only replaced with `overwrite=True`, and a `barcode`/`feature_id` column that
   disagrees with `obs_names`/`var_names` triggers a warning.
   `atera` keeps categorical colors and the manifest's clusterings/annotations in `table.uns` for this.
-- `atera_to_parquet` converter: writes an Atera bundle's `transcripts.zarr.zip` to a `proseg`-compatible
-  `transcripts.parquet` (readable via `proseg --xenium`), streaming one spatial tile at a time.
 - `xenium` reads pre-1.3.0 (XOA < 1.3.0) and CSV-only bundles: when the parquet files and
   `cells.zarr.zip` are absent, the table, boundaries, and transcripts are read from the `cells.csv`,
   `cell_boundaries.csv`, `nucleus_boundaries.csv` and `transcripts.csv` outputs (`.gz` or plain),

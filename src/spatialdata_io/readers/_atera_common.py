@@ -73,7 +73,7 @@ DEFAULT_VAR_COLUMNS = [
 
 # Number of `obs` rows read per `X` chunk in the readers' lazy `dask` array for the table.
 DEFAULT_TABLE_ROW_CHUNK_SIZE = 50_000
-# Max transcripts per `dask` partition / `atera_to_parquet` batch (~130 MB of decoded columns).
+# Max transcripts per `dask` partition (~130 MB of decoded columns).
 DEFAULT_TRANSCRIPT_CHUNK_ROWS = 5_000_000
 
 _UINT32_SENTINEL = np.iinfo(np.uint32).max
@@ -239,7 +239,7 @@ def _tile_row_ranges(n_rows: int, chunk_rows: int = DEFAULT_TRANSCRIPT_CHUNK_ROW
     """Split a tile of ``n_rows`` transcripts into contiguous ``(start, stop)`` row ranges of at most `chunk_rows`.
 
     A single tile can hold ~100M+ transcripts, so reading it whole takes gigabytes (per concurrently running `dask`
-    task, or per tile in `atera_to_parquet`). An empty tile still yields one empty range, so it keeps a partition.
+    task). An empty tile still yields one empty range, so it keeps a partition.
     """
     return [(start, min(start + chunk_rows, n_rows)) for start in range(0, n_rows, chunk_rows)] or [(0, 0)]
 

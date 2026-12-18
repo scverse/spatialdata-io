@@ -8,7 +8,6 @@ import zarr
 from anndata.io import write_elem
 from scipy.sparse import csr_matrix
 from spatialdata.models import get_table_keys
-from tests.converters.test_atera_to_parquet import _write_atera_dataset
 from xarray import DataTree
 
 from spatialdata_io._constants._constants import AteraKeys
@@ -18,6 +17,25 @@ from spatialdata_io.readers.atera import _get_table, read_table_for_cells, read_
 
 # Atera `cell_id`s are large packed integers, unrelated to the `1..n_obs` values in the `cell_labels` raster.
 CELL_IDS = [4_320_252_178, 4_975_876_403, 5_016_677_209, 5_217_424_078]
+
+
+def _write_transcripts(path: Path, tile_sizes: dict[str, int]) -> None:
+    """Write a minimal ``transcripts.zarr.zip``, with each tile's transcripts split between two genes."""
+    store = zarr.storage.ZipStore(path / AteraKeys.TRANSCRIPTS_FILE, mode="w")
+    try:
+        grid = zarr.open_group(store, mode="w", zarr_format=2).create_group(str(AteraKeys.GRID_GROUP))
+        for tile_key, n in tile_sizes.items():
+            tile = grid.create_group(tile_key)
+            half = n // 2
+            tile.create_array(str(AteraKeys.TRANSCRIPTS_LOCATION), data=np.zeros((n, 3), dtype=np.float32))
+            tile.create_array(
+                str(AteraKeys.TRANSCRIPTS_GENE_OFFSET), data=np.array([[0, half], [half, n]], dtype=np.uint32)
+            )
+            tile.create_array(str(AteraKeys.CELL_ID), data=np.zeros((n, 2), dtype=np.uint32))
+            tile.create_array(str(AteraKeys.TRANSCRIPTS_OVERLAPS_NUCLEUS), data=np.zeros((n, 1), dtype=np.uint8))
+            tile.create_array(str(AteraKeys.TRANSCRIPTS_QUALITY_SCORE), data=np.zeros((n, 1), dtype=np.float32))
+    finally:
+        store.close()
 
 
 @pytest.fixture
@@ -119,7 +137,7 @@ def test_tile_row_ranges() -> None:
 
 
 def test_chunked_tile_reads_match_whole_tile(tmp_path: Path) -> None:
-    _write_atera_dataset(tmp_path, {"0,0": 7}, ["0,0"], ids={})
+    _write_transcripts(tmp_path, {"0,0": 7})
     feature_names = ["GENE_A", "GENE_B"]
     whole = _read_transcript_tile(tmp_path, "0,0", feature_names)
     # GENE_A owns rows 0-2 and GENE_B rows 3-6, so the 2-row chunks straddle the gene boundary.
@@ -130,7 +148,7 @@ def test_chunked_tile_reads_match_whole_tile(tmp_path: Path) -> None:
 
 
 def test_points_partitions_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _write_atera_dataset(tmp_path, {"0,0": 7, "0,1": 0}, ["0,0", "0,1"], ids={})
+    _write_transcripts(tmp_path, {"0,0": 7, "0,1": 0})
     monkeypatch.setattr(common, "_tile_row_ranges", lambda n: _tile_row_ranges(n, 3))
     points = common._get_points(tmp_path, pixel_size=1.0, feature_names=["GENE_A", "GENE_B"])
 
