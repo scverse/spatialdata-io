@@ -105,7 +105,7 @@ def _expected_after_roundtrip(table: ad.AnnData, back: ad.AnnData) -> ad.AnnData
     # the obs index is also stored as a column
     obs["barcode"] = obs.index
     # the reader adds the label of each cell, counting from 1
-    obs["label_id"] = np.arange(1, N_OBS + 1, dtype=back.obs["label_id"].dtype)
+    obs["label_id"] = np.arange(1, N_OBS + 1, dtype=np.uint32)
     # floats are stored as float32
     float32 = dict.fromkeys(["cell_area", "centroid_column", "centroid_row"], "float32")
     # cell IDs are stored as int64; the column order changes (not compared)
