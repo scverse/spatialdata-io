@@ -40,8 +40,9 @@ if TYPE_CHECKING:
 # wrong node kind) only exist from zarr 3.3.0. These two helpers provide the same behavior on older zarr
 # 3.x releases. We deliberately do not pin `zarr>=3.3.0` for now: it is a recent release, spatialdata itself
 # only requires `zarr>=3.0.0`, and a higher floor here could conflict with users' environments and other
-# scverse packages. Once spatialdata-io requires `zarr>=3.3.0`, remove the helpers and call the methods directly,
-# e.g. `_get_array(tile, key)` -> `tile.get_array(key)` and `_get_group(group, key)` -> `group.get_group(key)`.
+# scverse packages. Once spatialdata (or spatialdata-io) requires `zarr>=3.3.0`, remove the helpers and
+# call the methods directly, e.g. `_get_array(tile, key)` -> `tile.get_array(key)` and
+# `_get_group(group, key)` -> `group.get_group(key)`.
 def _get_array(group: zarr.Group, path: str) -> zarr.Array:
     """Return the array at ``path`` (relative to ``group``), raising if it is missing or a group."""
     node = group[path]
