@@ -10,6 +10,7 @@ from anndata.io import write_elem
 from scipy.sparse import csr_matrix
 from spatialdata import get_extent, match_table_to_element, read_zarr
 from spatialdata.models import get_table_keys
+from spatialdata.transformations import get_transformation
 from tests._utils import skip_if_below_python_version
 from xarray import DataTree
 
@@ -365,6 +366,41 @@ def test_example_data_matches_raw_files(dataset: str) -> None:
     # every transcript gets the gene of its codeword
     feature_name = sdata["transcripts"]["feature_name"].compute().astype(str).to_numpy()
     np.testing.assert_array_equal(feature_name, gene_names[codeword_gene_mapping[codeword_identity]])
+
+
+@skip_if_below_python_version()
+@pytest.mark.parametrize("dataset", ATERA_DATASETS)
+def test_example_data_pixel_size_from_transformations(dataset: str) -> None:
+    # microns per pixel, as given by `pixel_size` in the dataset's experiment.spatial
+    pixel_size = 0.21192053
+    f = Path("./data") / dataset
+    assert f.is_dir()
+    sdata = atera(f)
+    assert "pixel_size" not in sdata.attrs
+    # taken from the shapes' scale, and the same as in experiment.spatial
+    assert np.isclose(common._get_sdata_pixel_size(sdata, f), pixel_size)
+
+    # the readers that add to `sdata` use it for the same microns-to-pixels scale as `atera()`
+    common.read_cell_boundaries(sdata, f, shapes_key="cell_boundaries_level_0", mask_index=1)
+    assert get_transformation(sdata["cell_boundaries_level_0"]) == get_transformation(sdata["cell_boundaries"])
+    # the gridded polygons are quantized to 1/255 of each cell's bounding box
+    np.testing.assert_allclose(
+        sdata["cell_boundaries_level_0"].geometry.centroid.x, sdata["cell_boundaries"].geometry.centroid.x, atol=0.02
+    )
+    common.read_transcripts_for_genes(sdata, f, "ATOX1")
+    assert get_transformation(sdata["transcripts_subset"]) == get_transformation(sdata["cell_boundaries"])
+    transcripts = atera(f, transcripts=True)["transcripts"].compute()
+    np.testing.assert_allclose(
+        sdata["transcripts_subset"]["x"].compute(), transcripts[transcripts["feature_name"] == "ATOX1"]["x"]
+    )
+
+    assert np.isclose(common._get_sdata_pixel_size(sdata), pixel_size)
+
+    # without points or shapes, the pixel size is read from the bundle, which then has to be passed
+    sdata_images = atera(f, cells_boundaries=False, nucleus_boundaries=False)
+    assert np.isclose(common._get_sdata_pixel_size(sdata_images, f), pixel_size)
+    with pytest.raises(ValueError, match="Pass `path`"):
+        common._get_sdata_pixel_size(sdata_images)
 
 
 @skip_if_below_python_version()

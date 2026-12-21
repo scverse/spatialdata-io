@@ -209,7 +209,6 @@ def atera(
     tables = {"table": table} if table is not None else {}
     sdata = SpatialData(images=images, labels=labels, points=points, tables=tables, shapes=shapes)
     sdata = _set_reader_metadata(sdata, "atera")
-    sdata.attrs[str(AteraKeys.PIXEL_SIZE)] = pixel_size
     return sdata
 
 

@@ -24,7 +24,7 @@ from spatialdata.models import (
     PointsModel,
     ShapesModel,
 )
-from spatialdata.transformations import set_transformation
+from spatialdata.transformations import get_transformation, set_transformation
 from spatialdata.transformations.transformations import Identity, Scale
 from xarray import DataTree
 
@@ -416,7 +416,8 @@ def read_transcripts_for_genes(
     the full transcripts table.
 
     Requires ``sdata`` to have been read with ``cells_table=True``, to look up gene indices (via
-    the table's `var`) and `pixel_size` (via ``sdata.attrs``).
+    the table's `var`). The pixel size is taken from the transformation of the points or shapes already in
+    ``sdata`` (see `_get_sdata_pixel_size`).
 
     Parameters
     ----------
@@ -444,7 +445,7 @@ def read_transcripts_for_genes(
     path = Path(path)
     feature_names = sdata.tables["table"].var[str(AteraKeys.FEATURE_NAME)].astype(str).tolist()
     gene_indices = {gene: feature_names.index(gene) for gene in genes}
-    pixel_size = cast(float, sdata.attrs[str(AteraKeys.PIXEL_SIZE)])
+    pixel_size = _get_sdata_pixel_size(sdata, path)
 
     if by_codeword:
         gene_codewords = _get_gene_codewords(path, genes)
@@ -592,8 +593,8 @@ def read_cell_boundaries(
     ``absolute = cell_min + relative / 255 * (cell_max - cell_min)``.
 
     Requires ``sdata`` to have been read with ``cells_table=True``, to map row positions in
-    ``gridded_polygon_sets`` to cell ids (via the table's `obs`), and `pixel_size` (via
-    ``sdata.attrs``).
+    ``gridded_polygon_sets`` to cell ids (via the table's `obs`). The pixel size is taken from the
+    transformation of the points or shapes already in ``sdata`` (see `_get_sdata_pixel_size`).
 
     Parameters
     ----------
@@ -618,7 +619,7 @@ def read_cell_boundaries(
     ``sdata``, with ``sdata.shapes[shapes_key]`` added (mutated in place, and also returned).
     """
     path = Path(path)
-    pixel_size = cast(float, sdata.attrs[str(AteraKeys.PIXEL_SIZE)])
+    pixel_size = _get_sdata_pixel_size(sdata, path)
     cell_ids = sdata.tables["table"].obs[str(AteraKeys.CELL_ID)].to_numpy()
     is_nucleus = mask_index == 0
 
@@ -698,6 +699,29 @@ def _parse_morphology_channel_index(filename: str) -> int:
     if match is None:
         raise ValueError(f"Expected a morphology image filename of the form 'chNNNN_<name>.ome.tif', found {filename}")
     return int(match.group(1))
+
+
+def _get_sdata_pixel_size(sdata: SpatialData, path: Path | None = None) -> float:
+    """Return the pixel size (microns/pixel) that the points and shapes of ``sdata`` were read with.
+
+    The readers store points and shapes in microns, with a ``Scale(1 / pixel_size)`` to ``"global"``, so the
+    pixel size is read back from the first such transformation. If ``sdata`` has no points or shapes with a
+    plain scale to ``"global"`` (e.g. none were read, or they were registered with another transformation),
+    the pixel size is read from the bundle at ``path``; without ``path``, a `ValueError` is raised.
+    """
+    elements: list[dd.DataFrame | GeoDataFrame] = [*sdata.points.values(), *sdata.shapes.values()]
+    for element in elements:
+        transformation = cast("dict[str, Any]", get_transformation(element, get_all=True)).get("global")
+        if isinstance(transformation, Scale) and set(transformation.axes) == {"x", "y"}:
+            scale = dict(zip(transformation.axes, transformation.scale, strict=True))
+            if np.isclose(scale["x"], scale["y"]):
+                return 1.0 / float(scale["x"])
+    if path is None:
+        raise ValueError(
+            "Cannot determine the pixel size: `sdata` has no points or shapes with a scale transformation to "
+            "'global'. Pass `path`, the Atera bundle, to read the pixel size from it."
+        )
+    return _get_pixel_size(path)
 
 
 def _get_pixel_size(path: Path) -> float:
