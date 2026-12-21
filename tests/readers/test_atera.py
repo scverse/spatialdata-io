@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 from typing import cast
 
@@ -7,13 +8,15 @@ import pytest
 import zarr
 from anndata.io import write_elem
 from scipy.sparse import csr_matrix
+from spatialdata import get_extent, match_table_to_element, read_zarr
 from spatialdata.models import get_table_keys
+from tests._utils import skip_if_below_python_version
 from xarray import DataTree
 
 from spatialdata_io._constants._constants import AteraKeys
 from spatialdata_io.readers import _atera_common as common
 from spatialdata_io.readers._atera_common import _read_transcript_tile, _tile_row_ranges
-from spatialdata_io.readers.atera import _get_table, read_table_for_cells, read_table_for_genes, read_var
+from spatialdata_io.readers.atera import _get_table, atera, read_table_for_cells, read_table_for_genes, read_var
 
 # Atera `cell_id`s are large packed integers, unrelated to the `1..n_obs` values in the `cell_labels` raster.
 CELL_IDS = [4_320_252_178, 4_975_876_403, 5_016_677_209, 5_217_424_078]
@@ -234,3 +237,129 @@ def test_ragged_vlen_chunk_decode_rejects_single_string_middle_chunk(tmp_path: P
         np.testing.assert_array_equal(common._get_array(group, "strings")[6:], ["b6"])
         with pytest.raises(ValueError, match="could not broadcast"):
             common._get_array(group, "strings")[:]
+
+
+# --------------------------------------------------------------------------------------------------
+# atera() on the real tiny Atera dataset
+# --------------------------------------------------------------------------------------------------
+
+# See https://github.com/scverse/spatialdata-io/blob/main/.github/workflows/prepare_test_data.yaml for instructions on
+# how to download and place the data on disk
+ATERA_DATASETS = ["tiny_atera_dataset_outs"]
+
+
+@skip_if_below_python_version()
+@pytest.mark.parametrize(
+    "dataset,transcripts,expected",
+    [
+        ("tiny_atera_dataset_outs", False, "{'y': (0, 151), 'x': (0, 151)}"),
+        ("tiny_atera_dataset_outs", True, "{'y': (0, 151), 'x': (0, 151), 'z': (2, 14)}"),
+    ],
+)
+def test_example_data_data_extent(dataset: str, transcripts: bool, expected: str) -> None:
+    f = Path("./data") / dataset
+    assert f.is_dir()
+    sdata = atera(f, transcripts=transcripts)
+
+    extent = get_extent(sdata, exact=False)
+    extent = {ax: (math.floor(extent[ax][0]), math.ceil(extent[ax][1])) for ax in extent}
+    assert str(extent) == expected
+
+
+@skip_if_below_python_version()
+@pytest.mark.parametrize("dataset", ATERA_DATASETS)
+def test_example_data_index_integrity(dataset: str) -> None:
+    f = Path("./data") / dataset
+    assert f.is_dir()
+    sdata = atera(f, transcripts=True, morphology_3d_images=True)
+
+    # fmt: off
+    # test elements
+    assert sdata["morphology"].coords["c"].values.tolist() == ["DAPI", "ATP1A1/CD45/E-Cadherin", "18S", "alphaSMA/Vimentin"]
+    assert sdata["morphology"].sel(c="DAPI", y=88.5, x=32.5).data.compute() == 29340
+    assert sdata["morphology"].sel(c="ATP1A1/CD45/E-Cadherin", y=127.5, x=76.5).data.compute() == 13348
+    assert sdata["morphology_3d"]["scale0"]["image"].sel(c="dapi_3d", z=2.5, y=123.5, x=87.5).data.compute() == 23345
+    assert sdata["cell_labels"]["scale0"]["image"].sel(y=1.5, x=124.5).data.compute() == 4
+    assert sdata["cell_labels"]["scale0"]["image"].sel(y=79.5, x=103.5).data.compute() == 11
+    assert sdata["nucleus_labels"]["scale0"]["image"].sel(y=6.5, x=125.5).data.compute() == 5
+    assert sdata["nucleus_labels"]["scale0"]["image"].sel(y=76.5, x=101.5).data.compute() == 12
+    transcripts = sdata["transcripts"].compute()
+    assert len(transcripts) == 1023
+    assert np.allclose(transcripts.loc[[0, 500, 1022]]["x"], [2.828125, 16.171875, 26.8125])
+    assert transcripts.loc[[0, 500, 1022]]["feature_name"].tolist() == ["ATOX1", "GNLY", "NegControlProbe_00009"]
+    assert transcripts.loc[[0, 500, 1022]]["cell_id"].tolist() == [7561650953, -1, 5217424078]
+    assert sdata["cell_boundaries"].index.name == "cell_id"
+    assert np.isclose(sdata["cell_boundaries"].loc[4975876403].geometry.centroid.x, 6.769028842953114)
+    # every nucleus belongs to a cell (one cell has two nuclei)
+    assert len(sdata["nucleus_boundaries"]) == 14
+    assert set(sdata["nucleus_boundaries"]["cell_id"]) == set(sdata["cell_boundaries"].index)
+    assert np.array_equal(sdata["table"].X[:3].compute().indices[:3], [0, 2, 3])
+    # fmt: on
+
+    # test table annotation
+    table = sdata["table"]
+    assert get_table_keys(table) == ("cell_labels", "region", "label_id")
+    assert table.shape == (13, 132)
+    assert table.obs["label_id"].tolist() == list(range(1, 14))
+    assert table.obs["cell_id"][:3].tolist() == CELL_IDS[:3]
+    assert set(table.obs["cell_id"]) == set(sdata["cell_boundaries"].index)
+
+
+@skip_if_below_python_version()
+@pytest.mark.xfail(
+    reason="`obs` has both a `barcode` index and a `barcode` column, so spatialdata's `reset_index()` fails",
+    raises=ValueError,
+    strict=True,
+)
+@pytest.mark.parametrize("dataset", ATERA_DATASETS)
+def test_example_data_match_table_to_element(dataset: str) -> None:
+    f = Path("./data") / dataset
+    assert f.is_dir()
+    sdata = atera(f)
+
+    matched_table = match_table_to_element(sdata, element_name="cell_labels", table_name="table")
+    assert len(matched_table) == 13
+    assert matched_table.obs["cell_id"][:3].tolist() == CELL_IDS[:3]
+
+    # the table is filtered along with the elements it annotates
+    queried = sdata.query.bounding_box(
+        axes=("x", "y"), min_coordinate=[0, 0], max_coordinate=[75, 75], target_coordinate_system="global"
+    )
+    assert 0 < len(queried["table"]) < 13
+
+
+@skip_if_below_python_version()
+@pytest.mark.parametrize("dataset", ATERA_DATASETS)
+def test_example_data_write_read(dataset: str, tmp_path: Path) -> None:
+    f = Path("./data") / dataset
+    assert f.is_dir()
+    sdata = atera(f, transcripts=True, morphology_3d_images=True)
+
+    sdata.write(tmp_path / "data.zarr")
+    sdata_read = read_zarr(tmp_path / "data.zarr")
+    assert set(sdata_read.images) == {"morphology", "morphology_3d"}
+    assert set(sdata_read.labels) == {"cell_labels", "nucleus_labels"}
+    assert set(sdata_read.shapes) == {"cell_boundaries", "nucleus_boundaries"}
+    assert set(sdata_read.points) == {"transcripts"}
+    assert sdata_read["table"].shape == sdata["table"].shape
+
+
+@skip_if_below_python_version()
+@pytest.mark.parametrize("dataset", ATERA_DATASETS)
+def test_example_data_optional_elements(dataset: str) -> None:
+    f = Path("./data") / dataset
+    assert f.is_dir()
+    sdata = atera(
+        f,
+        cells_table=False,
+        cells_boundaries=False,
+        nucleus_boundaries=False,
+        cells_labels=False,
+        nucleus_labels=False,
+        morphology_images=False,
+    )
+    assert len(list(sdata.gen_elements())) == 0
+
+    sdata = atera(f, cells_labels=False, nucleus_labels=False)
+    # without the labels, the table annotates the cell boundaries instead
+    assert get_table_keys(sdata["table"]) == ("cell_boundaries", "region", "cell_id")

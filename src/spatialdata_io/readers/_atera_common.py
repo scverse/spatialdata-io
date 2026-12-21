@@ -791,6 +791,10 @@ def _get_morphology_images(
         per_file_levels = [_tiled_imread(f, imread_kwargs, n_levels) for f in files]
         n = min(len(lv) for lv in per_file_levels)
         levels = [da.stack([lv[i] for lv in per_file_levels], axis=0) for i in range(n)]
+        chunks = image_models_kwargs.get("chunks")
+        if isinstance(chunks, tuple) and len(chunks) == 3:
+            # the default `chunks` are given for (c, y, x); keep the file's own chunking along z
+            image_models_kwargs = {**image_models_kwargs, "chunks": dict(zip(("c", "y", "x"), chunks, strict=True))}
         return _parse_morphology_pyramid(levels, ("c", "z", "y", "x"), channel_names, image_models_kwargs, Image3DModel)
 
     # Each 2D file is itself a multi-page OME-TIFF containing every channel of the panel (shape
