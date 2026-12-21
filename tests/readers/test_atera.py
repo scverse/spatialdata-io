@@ -323,6 +323,44 @@ def test_example_data_index_integrity(dataset: str) -> None:
 
 @skip_if_below_python_version()
 @pytest.mark.parametrize("dataset", ATERA_DATASETS)
+def test_example_data_matches_raw_files(dataset: str) -> None:
+    # New with respect to the Xenium tests, which have no equivalent check.
+    # Cross-check the reader against values decoded here directly from the zarr stores, through paths the reader
+    # does not use (e.g. the transcripts' genes via their codewords rather than the per-gene row ranges)
+    f = Path("./data") / dataset
+    assert f.is_dir()
+    sdata = atera(f, transcripts=True)
+
+    def open_zip(name: str) -> zarr.Group:
+        return zarr.open_group(zarr.storage.ZipStore(f / name, read_only=True), mode="r")
+
+    cells = open_zip("cells.zarr.zip")
+    transcripts = open_zip("transcripts.zarr.zip")
+    gene_names = np.array(transcripts.attrs["gene_names"])
+    codeword_gene_mapping = np.array(transcripts.attrs["codeword_gene_mapping"])
+    codeword_identity = np.asarray(common._get_array(transcripts, "grid/0,0/codeword_identity")[...]).ravel()
+
+    # the labels are the masks as stored, numbered 1..n_cells
+    cell_mask = np.asarray(common._get_array(cells, "masks/1")[...])
+    nucleus_mask = np.asarray(common._get_array(cells, "masks/0")[...])
+    np.testing.assert_array_equal(sdata["cell_labels"]["scale0"]["image"].data.compute(), cell_mask)
+    np.testing.assert_array_equal(sdata["nucleus_labels"]["scale0"]["image"].data.compute(), nucleus_mask)
+    np.testing.assert_array_equal(np.unique(cell_mask[cell_mask > 0]), np.arange(1, 14))
+
+    # the table rows follow the order of the cells in cells.zarr.zip
+    raw_cell_id = np.asarray(common._get_array(cells, "cell_id")[...]).astype(np.int64)
+    np.testing.assert_array_equal(sdata["table"].obs["cell_id"], raw_cell_id[:, 0] + (raw_cell_id[:, 1] << 32))
+
+    # the genes follow the same order in the table and in the transcripts
+    assert sdata["table"].var["feature_name"].tolist() == gene_names.tolist()
+
+    # every transcript gets the gene of its codeword
+    feature_name = sdata["transcripts"]["feature_name"].compute().astype(str).to_numpy()
+    np.testing.assert_array_equal(feature_name, gene_names[codeword_gene_mapping[codeword_identity]])
+
+
+@skip_if_below_python_version()
+@pytest.mark.parametrize("dataset", ATERA_DATASETS)
 def test_example_data_match_table_to_element(dataset: str) -> None:
     f = Path("./data") / dataset
     assert f.is_dir()
