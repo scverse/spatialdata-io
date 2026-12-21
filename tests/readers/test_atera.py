@@ -181,3 +181,56 @@ def test_morphology_images_use_embedded_pyramid(tmp_path: Path) -> None:
     assert [image[k]["image"].shape for k in image.children] == [(2, 64, 96), (2, 32, 48), (2, 16, 24)]
     # The lowest level is read from the stored pyramid, not downsampled from `scale0`.
     np.testing.assert_array_equal(np.asarray(image["scale2"]["image"])[0], full[0, ::4, ::4])
+
+
+def _write_strings_with_unpadded_trailing_chunk(path: Path, n: int, chunk: int) -> zarr.Group:
+    """Write ``n`` strings in chunks of ``chunk``, storing the trailing chunk unpadded (as some Atera bundles do)."""
+    import numcodecs
+
+    group = zarr.open_group(path, mode="w", zarr_format=2)
+    values = np.array([f"b{i}" for i in range(n)], dtype=object)
+    group.create_array("strings", shape=(n,), chunks=(chunk,), dtype=str, compressors=None)[:] = values
+    last = (n - 1) // chunk
+    (path / "strings" / str(last)).write_bytes(numcodecs.VLenUTF8().encode(values[last * chunk :]))
+    return group
+
+
+@pytest.mark.parametrize("n", [7, 8, 2])
+def test_ragged_vlen_chunk_decode_reads_unpadded_trailing_chunk(tmp_path: Path, n: int) -> None:
+    group = _write_strings_with_unpadded_trailing_chunk(tmp_path / "data.zarr", n=n, chunk=3)
+    with pytest.raises(ValueError, match="cannot reshape"):
+        common._get_array(group, "strings")[:]
+    with common._patched_ragged_vlen_chunk_decode(group):
+        np.testing.assert_array_equal(common._get_array(group, "strings")[:], [f"b{i}" for i in range(n)])
+
+
+def test_ragged_vlen_chunk_decode_rejects_other_short_chunks(tmp_path: Path) -> None:
+    import numcodecs
+
+    path = tmp_path / "data.zarr"
+    group = _write_strings_with_unpadded_trailing_chunk(path, n=8, chunk=3)
+    # a damaged non-trailing string chunk with the trailing chunk's size
+    (path / "strings" / "0").write_bytes(numcodecs.VLenUTF8().encode(np.array(["x", "y"], dtype=object)))
+    # a damaged numeric chunk
+    group.create_array("numbers", data=np.arange(6), chunks=(3,), compressors=None)
+    (path / "numbers" / "0").write_bytes(np.array([7]).tobytes())
+    with common._patched_ragged_vlen_chunk_decode(group):
+        with pytest.raises(ValueError, match="could not broadcast"):
+            common._get_array(group, "strings")[:]
+        with pytest.raises(ValueError, match="cannot reshape"):
+            common._get_array(group, "numbers")[:]
+
+
+def test_ragged_vlen_chunk_decode_rejects_single_string_middle_chunk(tmp_path: Path) -> None:
+    # With a 1-string trailing chunk, a damaged 1-string middle chunk passes the size check and would be
+    # broadcast by numpy over its selection without an error, unless the patch pads it.
+    import numcodecs
+
+    path = tmp_path / "data.zarr"
+    group = _write_strings_with_unpadded_trailing_chunk(path, n=7, chunk=3)
+    # a damaged non-trailing chunk left with a single string, the trailing chunk's size
+    (path / "strings" / "0").write_bytes(numcodecs.VLenUTF8().encode(np.array(["x"], dtype=object)))
+    with common._patched_ragged_vlen_chunk_decode(group):
+        np.testing.assert_array_equal(common._get_array(group, "strings")[6:], ["b6"])
+        with pytest.raises(ValueError, match="could not broadcast"):
+            common._get_array(group, "strings")[:]

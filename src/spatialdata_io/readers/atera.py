@@ -340,7 +340,7 @@ def _get_table(
     try:
         group = zarr.open_group(store, mode="r")
 
-        with _patched_ragged_vlen_chunk_decode():
+        with _patched_ragged_vlen_chunk_decode(group):
             var_df = _read_dataframe(group, AteraKeys.VAR_GROUP)
             feature_names = var_df[str(AteraKeys.FEATURE_NAME)].astype(str).tolist()
             if var_columns != "all":
@@ -404,7 +404,7 @@ def read_var(path: str | Path) -> pd.DataFrame:
     store = zarr.storage.ZipStore(path / AteraKeys.CELL_FEATURE_MATRIX_FILE, read_only=True)
     try:
         group = zarr.open_group(store, mode="r")
-        with _patched_ragged_vlen_chunk_decode():
+        with _patched_ragged_vlen_chunk_decode(group):
             var_df = _read_dataframe(group, AteraKeys.VAR_GROUP)
     finally:
         store.close()
@@ -452,7 +452,7 @@ def read_table_for_cells(
     store = zarr.storage.ZipStore(path / AteraKeys.CELL_FEATURE_MATRIX_FILE, read_only=True)
     try:
         group = zarr.open_group(store, mode="r")
-        with _patched_ragged_vlen_chunk_decode():
+        with _patched_ragged_vlen_chunk_decode(group):
             var_df = _read_dataframe(group, AteraKeys.VAR_GROUP)
             if var_columns != "all":
                 var_df = var_df[list(var_columns)]
@@ -513,7 +513,7 @@ def read_table_for_genes(path: str | Path, genes: str | Sequence[str]) -> AnnDat
     try:
         group = zarr.open_group(store, mode="r")
 
-        with _patched_ragged_vlen_chunk_decode():
+        with _patched_ragged_vlen_chunk_decode(group):
             var_df = _read_dataframe(group, AteraKeys.VAR_GROUP)[
                 [str(AteraKeys.FEATURE_ID), str(AteraKeys.FEATURE_NAME)]
             ]

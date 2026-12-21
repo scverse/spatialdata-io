@@ -36,13 +36,8 @@ if TYPE_CHECKING:
     from xarray import DataArray
 
 
-# `zarr.Group.get_array` / `zarr.Group.get_group` (typed lookups that raise on a missing node or on the
-# wrong node kind) only exist from zarr 3.3.0. These two helpers provide the same behavior on older zarr
-# 3.x releases. We deliberately do not pin `zarr>=3.3.0` for now: it is a recent release, spatialdata itself
-# only requires `zarr>=3.0.0`, and a higher floor here could conflict with users' environments and other
-# scverse packages. Once spatialdata (or spatialdata-io) requires `zarr>=3.3.0`, remove the helpers and
-# call the methods directly, e.g. `_get_array(tile, key)` -> `tile.get_array(key)` and
-# `_get_group(group, key)` -> `group.get_group(key)`.
+# Backports of `zarr.Group.get_array` / `zarr.Group.get_group`, which need zarr>=3.3.0.
+# TODO: use those methods directly once spatialdata requires zarr>=3.3.0.
 def _get_array(group: zarr.Group, path: str) -> zarr.Array:
     """Return the array at ``path`` (relative to ``group``), raising if it is missing or a group."""
     node = group[path]
@@ -79,26 +74,36 @@ DEFAULT_TRANSCRIPT_CHUNK_ROWS = 5_000_000
 _UINT32_SENTINEL = np.iinfo(np.uint32).max
 
 
+# Kept only so that already released Atera data can still be read: some bundles (e.g. samples with more than
+# 1M barcodes) store the trailing chunk of their string arrays without padding. An upstream fix is preferable
+# (writing padded chunks, as the Zarr spec requires, is being fixed on the Atera side); once data with unpadded
+# chunks is no longer expected in the wild, remove this patch and its call sites.
 @contextlib.contextmanager
-def _patched_ragged_vlen_chunk_decode() -> Generator[None]:
-    """Work around ``zarr``'s `V2Codec` failing to decode a vlen (string) array's ragged trailing chunk.
+def _patched_ragged_vlen_chunk_decode(group: zarr.Group) -> Generator[None]:
+    """Let ``zarr`` read the unpadded trailing chunk of the 1-D variable-length string arrays in ``group``.
 
-    `obs`/`var`'s string columns (e.g. `barcode`) are stored as 1-D zarr v2 arrays with a fixed
-    chunk size chosen independently of the row count (e.g. `1_000_000`), so the trailing chunk is
-    usually smaller than that nominal size. For fixed-width dtypes this is harmless: `zarr` pads an
-    incomplete edge chunk to the full chunk shape (with the fill value) before compression, so it
-    always decodes back to the full nominal size. Variable-length (`vlen-utf8`/`StringDType`)
-    chunks aren't padded this way -- only the elements actually written are stored -- but
-    `V2Codec._decode_single` unconditionally reshapes the decoded chunk to the nominal chunk shape
-    regardless of dtype, so reading across that trailing chunk raises e.g. ``ValueError: cannot
-    reshape array of size 376951 into shape (1000000,)``. Reproduced against `zarr` 3.1.6 and
-    3.4.0 (the latest release as of writing); no matching issue found upstream yet.
+    `obs`/`var`'s string columns (e.g. `barcode`) are 1-D zarr v2 arrays with a fixed chunk size chosen
+    independently of the row count (e.g. `1_000_000`). The Zarr spec requires every chunk, including the
+    trailing one, to be stored with the full chunk shape (padded with the fill value), and `zarr` does so
+    when writing. Some Atera bundles instead store only the strings actually present in the trailing chunk,
+    so `V2Codec._decode_single`, which reshapes each decoded chunk to the nominal chunk shape, raises e.g.
+    ``ValueError: cannot reshape array of size 376951 into shape (1000000,)``.
 
-    This patches `V2Codec._decode_single` (the abstract-method entry point present on every
-    `zarr` 3.x release, unlike the private `_decode_sync`/`_decode_single` split introduced partway
-    through the 3.x series) for the duration of the context, falling back to the chunk's actual
-    (smaller) size instead of raising, only for the 1-D case this affects; any other reshape failure
-    (e.g. a genuinely corrupt chunk, or a ragged chunk in more than one dimension) is still raised.
+    For the duration of the context, this patches `V2Codec._decode_single` (present on every `zarr` 3.x
+    release) to accept a decoded chunk smaller than the nominal chunk shape only when all of these hold:
+
+    - the chunk decodes to variable-length strings (object or `StringDType`), so numeric arrays are never
+      affected;
+    - the chunk is 1-D;
+    - its size is exactly the size of the trailing chunk of a 1-D variable-length string array of ``group``
+      (``shape[0] % chunks[0]``, or ``shape[0]`` when the array is smaller than one chunk) with the same
+      nominal chunk size.
+
+    The codec does not know a chunk's position, but a short chunk of that size at any other position cannot
+    fill the selection read from it, so `zarr` still raises instead of returning wrong data. A single-string
+    chunk is padded with one empty string first, as `numpy` would otherwise broadcast it over the whole
+    selection; reads of the real trailing chunk never reach the padding. Any other mismatch (e.g. a damaged
+    numeric chunk) raises as without the patch.
     """
     try:
         from numcodecs.compat import ensure_ndarray_like
@@ -107,6 +112,21 @@ def _patched_ragged_vlen_chunk_decode() -> Generator[None]:
     except ImportError:
         # `zarr`'s internal layout changed enough that this patch no longer applies; read without
         # it rather than fail outright (bundles without a ragged vlen chunk are unaffected either way).
+        yield
+        return
+
+    # nominal chunk size -> sizes of the unpadded trailing chunks it may have
+    trailing_sizes: dict[int, set[int]] = {}
+    for _, node in group.members(max_depth=None):
+        if (
+            isinstance(node, zarr.Array)
+            and node.metadata.zarr_format == 2
+            and node.ndim == 1
+            and node.dtype.kind in ("O", "T")
+            and node.shape[0] % node.chunks[0] != 0
+        ):
+            trailing_sizes.setdefault(node.chunks[0], set()).add(node.shape[0] % node.chunks[0])
+    if not trailing_sizes:
         yield
         return
 
@@ -129,12 +149,21 @@ def _patched_ragged_vlen_chunk_decode() -> Generator[None]:
                 raise RuntimeError("cannot read object array without object codec")
 
             chunk = chunk.reshape(-1, order="A")
-            nominal_size = int(np.prod(chunk_spec.shape))
-            if chunk.size == nominal_size:
+            is_unpadded_trailing_chunk = (
+                chunk.dtype.kind in ("O", "T")
+                and len(chunk_spec.shape) == 1
+                and chunk.size in trailing_sizes.get(chunk_spec.shape[0], ())
+            )
+            if not is_unpadded_trailing_chunk:
+                # same as upstream: raises if the chunk does not have the nominal chunk size
                 chunk = chunk.reshape(chunk_spec.shape, order=chunk_spec.order)
-            elif len(chunk_spec.shape) != 1:
-                raise ValueError(f"cannot reshape array of size {chunk.size} into shape {chunk_spec.shape}")
-            # else: ragged trailing chunk of a 1-D vlen array -- keep its natural, smaller size.
+            elif chunk.size == 1:
+                # A trailing chunk of 1 string makes every 1-string chunk pass the check above, including a
+                # damaged non-trailing one. Returned as is, `numpy` would broadcast that single string over the
+                # whole selection read from the chunk (e.g. `out[0:10] = ["x"]`) and return wrong data without an
+                # error. With one padding element the chunk no longer broadcasts, so such a read raises; reads of
+                # the real trailing chunk only select its first element and never see the padding.
+                chunk = np.concatenate([chunk, np.array([""], dtype=chunk.dtype)])
             return get_ndbuffer_class().from_ndarray_like(chunk)
 
         return await asyncio.to_thread(decode)
