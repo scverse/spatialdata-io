@@ -6,6 +6,7 @@ __version__ = version("spatialdata-io")
 
 _LAZY_IMPORTS: dict[str, str] = {
     # readers
+    "atera": "spatialdata_io.readers.atera",
     "codex": "spatialdata_io.readers.codex",
     "cosmx": "spatialdata_io.readers.cosmx",
     "curio": "spatialdata_io.readers.curio",
@@ -27,10 +28,13 @@ _LAZY_IMPORTS: dict[str, str] = {
     "image": "spatialdata_io.readers.generic",
     # converters
     "generic_to_zarr": "spatialdata_io.converters.generic_to_zarr",
+    # writers
+    "write_atera_cell_feature_matrix": "spatialdata_io.writers.atera",
 }
 
 __all__ = [
     # readers
+    "atera",
     "codex",
     "cosmx",
     "curio",
@@ -52,6 +56,8 @@ __all__ = [
     "image",
     # converters
     "generic_to_zarr",
+    # writers
+    "write_atera_cell_feature_matrix",
 ]
 
 
@@ -78,6 +84,7 @@ if TYPE_CHECKING:
     from spatialdata_io.converters.generic_to_zarr import generic_to_zarr
 
     # readers
+    from spatialdata_io.readers.atera import atera
     from spatialdata_io.readers.codex import codex
     from spatialdata_io.readers.cosmx import cosmx
     from spatialdata_io.readers.curio import curio
@@ -98,3 +105,6 @@ if TYPE_CHECKING:
         xenium_aligned_image,
         xenium_explorer_selection,
     )
+
+    # writers
+    from spatialdata_io.writers.atera import write_atera_cell_feature_matrix
