@@ -155,6 +155,14 @@ def test_tile_row_ranges() -> None:
     assert _tile_row_ranges(0, 4) == [(0, 0)]  # an empty tile keeps one (empty) partition
 
 
+def test_sorted_tile_keys_uses_tile_coordinates() -> None:
+    group = zarr.open_group(zarr.storage.MemoryStore(), mode="w", zarr_format=2)
+    for key in ["10,0", "2,1", "2,0", "0,10", "0,2"]:
+        group.create_group(key)
+    # integer order, not text order ("10,0" would sort before "2,0" as text)
+    assert common._sorted_tile_keys(group) == ["0,2", "0,10", "2,0", "2,1", "10,0"]
+
+
 def test_chunked_tile_reads_match_whole_tile(tmp_path: Path) -> None:
     _write_transcripts(tmp_path, {"0,0": 7})
     feature_names = ["GENE_A", "GENE_B"]

@@ -264,6 +264,15 @@ def _get_polygons(
     return _polygons_to_shapes(coords, num_vertices, cell_index, cell_ids, pixel_size, is_nucleus)
 
 
+def _sorted_tile_keys(group: zarr.Group) -> list[str]:
+    """Return the ``"tx,ty"`` grid tile keys of ``group``, sorted by their integer tile coordinates.
+
+    `zarr` yields a group's members in the order their metadata finishes loading, which can change from one
+    read to the next; sorting makes the order of the transcripts and polygons read from the tiles reproducible.
+    """
+    return sorted(group.group_keys(), key=lambda key: tuple(int(v) for v in key.split(",")))
+
+
 def _tile_row_ranges(n_rows: int, chunk_rows: int = DEFAULT_TRANSCRIPT_CHUNK_ROWS) -> list[tuple[int, int]]:
     """Split a tile of ``n_rows`` transcripts into contiguous ``(start, stop)`` row ranges of at most `chunk_rows`.
 
@@ -322,7 +331,7 @@ def _get_points(path: Path, pixel_size: float, feature_names: list[str]) -> dd.D
     try:
         group = zarr.open_group(store, mode="r")
         grid = _get_group(group, str(AteraKeys.GRID_GROUP))
-        tile_keys = sorted(grid.group_keys())
+        tile_keys = _sorted_tile_keys(grid)
         tile_sizes = {
             key: _get_array(_get_group(grid, key), str(AteraKeys.TRANSCRIPTS_LOCATION)).shape[0] for key in tile_keys
         }
@@ -455,7 +464,7 @@ def read_transcripts_for_genes(
     store = zarr.storage.ZipStore(path / AteraKeys.TRANSCRIPTS_FILE, read_only=True)
     try:
         group = zarr.open_group(store, mode="r")
-        tile_keys = sorted(_get_group(group, str(AteraKeys.GRID_GROUP)).group_keys())
+        tile_keys = _sorted_tile_keys(_get_group(group, str(AteraKeys.GRID_GROUP)))
 
         frames = []
         for tile_key in tile_keys:
@@ -630,7 +639,7 @@ def read_cell_boundaries(
         tile_size = float(grid_size[0]) * (2**pyramid_level)
         level_group = _get_group(mask_group, str(pyramid_level))
 
-        tile_keys = list(level_group.group_keys())
+        tile_keys = _sorted_tile_keys(level_group)
         if raw_bbox is not None:
             tile_keys = [key for key in tile_keys if _bbox_overlaps(_tile_bounds(key, tile_size), raw_bbox)]
 
