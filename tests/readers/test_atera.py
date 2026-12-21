@@ -142,7 +142,7 @@ def test_table_obs_index_does_not_shadow_the_barcode_column(atera_path: Path, ta
 
     assert adata.obs.index.name is None
     assert adata.obs["barcode"].tolist() == adata.obs_names.tolist()
-    adata.obs.reset_index()
+    cast(pd.DataFrame, adata.obs).reset_index()
 
 
 def test_read_var_is_writable(atera_path: Path) -> None:
@@ -322,11 +322,6 @@ def test_example_data_index_integrity(dataset: str) -> None:
 
 
 @skip_if_below_python_version()
-@pytest.mark.xfail(
-    reason="`obs` has both a `barcode` index and a `barcode` column, so spatialdata's `reset_index()` fails",
-    raises=ValueError,
-    strict=True,
-)
 @pytest.mark.parametrize("dataset", ATERA_DATASETS)
 def test_example_data_match_table_to_element(dataset: str) -> None:
     f = Path("./data") / dataset

@@ -102,8 +102,9 @@ def _expected_after_roundtrip(table: ad.AnnData, back: ad.AnnData) -> ad.AnnData
     """Return `table` with the changes that writing it and reading it back makes on purpose."""
     expected = table.copy()
     obs = expected.obs
-    # the obs index is also stored as a column
+    # the obs index is also stored as a column, and read back unnamed so that it does not shadow that column
     obs["barcode"] = obs.index
+    obs.index.name = None
     # the reader adds the label of each cell, counting from 1
     obs["label_id"] = np.arange(1, N_OBS + 1, dtype=np.uint32)
     # floats are stored as float32
@@ -112,8 +113,9 @@ def _expected_after_roundtrip(table: ad.AnnData, back: ad.AnnData) -> ad.AnnData
     expected.obs = obs[back.obs.columns].astype({"cell_id": "int64", **float32})
     # the coordinates are rebuilt from the float32 centroids
     expected.obsm["spatial"] = np.asarray(expected.obsm["spatial"], dtype=np.float32)
-    # the var index is also stored as a column
+    # the var index is also stored as a column, and read back unnamed like the obs index
     expected.var.insert(0, "feature_id", expected.var_names)
+    expected.var.index.name = None
     # strings are read back as object; the feature type and the genome become categorical
     expected.var = expected.var.astype({"feature_name": object, "feature_type": "category", "genome": "category"})
     # colors gain an alpha value and the reader adds `spatialdata_attrs` (not compared: `uns` has its own tests)
